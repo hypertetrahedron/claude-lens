@@ -2122,7 +2122,10 @@ class RemoteExtract(unittest.TestCase):
                     stdout=out, stderr=subprocess.PIPE, env=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             with tarfile.open(archive) as tar:
-                names = sorted(m.name.lstrip("./") for m in tar if m.isfile())
+                # Drop a leading "./" only. lstrip("./") strips a character
+                # set, which also ate the dot of ".claude-template".
+                names = sorted(m.name[2:] if m.name.startswith("./")
+                               else m.name for m in tar if m.isfile())
             self.assertEqual(names, [
                 ".claude-template/data/projects/p3/c.jsonl",
                 ".claude-whisper/data/projects/p2/b.jsonl",
