@@ -817,6 +817,28 @@ class Handler(BaseHTTPRequestHandler):
     # cap, so enough such clients is an unbounded thread leak.
     timeout = 30
 
+    def _refuse(self, code):
+        """Answer `code` to a request refused before its body was read.
+
+        The body is read and thrown away first when it declares a length
+        within the cap. Closing a connection whose body is still arriving
+        makes Windows reset it (WSAECONNABORTED), and the client then sees an
+        aborted connection instead of the status it was sent - a flake on CI,
+        and an undiagnosable one for a real exporter. A chunked or oversized
+        body is not drained; the connection is closed instead.
+        """
+        length = as_int(self.headers.get("Content-Length"), 0)
+        if (0 < length <= MAX_BODY_BYTES and "chunked" not in
+                self.headers.get("Transfer-Encoding", "").lower()):
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
+        self.send_response(code)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
     def do_POST(self):
         try:
             # A real OTLP/HTTP exporter is not a browser and never sends an
@@ -831,8 +853,7 @@ class Handler(BaseHTTPRequestHandler):
                 # real exporter, and silence would make the second one look
                 # like telemetry that simply stopped arriving.
                 _warn_origin(self.path, self.headers.get("Origin"))
-                self.send_response(403)
-                self.end_headers()
+                self._refuse(403)
                 return
             # Claude Code speaks OTLP/HTTP in JSON ("application/json") or,
             # from CLI 2.1.323, protobuf ("application/x-protobuf", now the
@@ -846,8 +867,7 @@ class Handler(BaseHTTPRequestHandler):
             if ctype not in CONTENT_TYPES:
                 note_rejected_content_type(self.path, ctype,
                                            self.headers.get("Content-Type"))
-                self.send_response(415)
-                self.end_headers()
+                self._refuse(415)
                 return
             if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
                 try:

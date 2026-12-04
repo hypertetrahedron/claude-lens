@@ -454,7 +454,8 @@ def task_xml(python, receiver, port=None, db=None, user="", start=None,
     arguments = " ".join(
         ["--headless", quote_arg(python), quote_arg(receiver)]
         + [quote_arg(a) for a in receiver_args(port, db)])
-    workdir = workdir or os.path.dirname(receiver)
+    # ntpath: this is a Windows task, built on any OS (its test runs on Linux).
+    workdir = workdir or ntpath.dirname(receiver)
     user_xml = "<UserId>%s</UserId>" % xml_escape(user) if user else ""
     return """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
