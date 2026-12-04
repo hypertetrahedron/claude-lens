@@ -433,6 +433,10 @@ class ServiceText(unittest.TestCase):
                 os.path.join(self.__class__.__name__, "nothing.exe"))),
             "nothing.exe")
 
+    def test_relative_db_is_made_absolute(self):
+        args = install.receiver_args(None, "m.db")
+        self.assertEqual(args[-1], os.path.abspath("m.db"))
+
     def test_systemd_unit(self):
         text = install.systemd_unit("/usr/bin/python3", "/home/u/lens/receiver.py",
                                     port=4999, db="/data/m.db")
@@ -440,8 +444,8 @@ class ServiceText(unittest.TestCase):
         self.assertIn("RestartSec=5", text)
         self.assertIn("WorkingDirectory=/home/u/lens", text)
         self.assertIn('ExecStart="/usr/bin/python3" "/home/u/lens/receiver.py" '
-                      "--exit-on-code-change --port 4999 --db "
-                      + os.path.abspath("/data/m.db"), text)
+                      "--exit-on-code-change --port 4999 --db /data/m.db",
+                      text)
         self.assertIn("WantedBy=default.target", text)
 
     def test_dry_run_runs_nothing(self):

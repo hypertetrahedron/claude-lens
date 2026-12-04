@@ -33,6 +33,7 @@ Standard library only; console output is ASCII.
 import argparse
 import datetime
 import json
+import ntpath
 import os
 import re
 import subprocess
@@ -432,7 +433,11 @@ def receiver_args(port, db):
     if port is not None and int(port) != DEFAULT_PORT:
         out += ["--port", str(int(port))]
     if db:
-        out += ["--db", os.path.abspath(db)]
+        # An absolute path in either spelling is left as given: task_xml()
+        # writes a Windows task, and its unit test runs on Linux too, where
+        # os.path would read "C:\x" as relative and prefix the cwd.
+        absolute = os.path.isabs(db) or ntpath.isabs(db)
+        out += ["--db", db if absolute else os.path.abspath(db)]
     return out
 
 
