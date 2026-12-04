@@ -31,7 +31,25 @@ Validated schema facts (checked against real transcripts, not assumed):
   attachment is {"type": "total_tokens_reminder", "text": "<total_tokens>N
   tokens left</total_tokens>"} and carries no promptId.
 - The Agent tool's result carries agentId / resolvedModel / description;
-  its tool_use input carries subagent_type / model / description.
+  its tool_use input carries subagent_type / model / description. A launch
+  that ran in the foreground also reports totalDurationMs / totalTokens /
+  totalToolUseCount. Subagent transcripts carry toolUseResult too (CLI
+  2.1.3xx), so a subagent's own launches are read from its file.
+- Prompts typed into a plugin's window: origin {"kind": "plugin", "name",
+  "asUser": true} (from 2.1.317). Timer-fired turns: isMeta, no origin,
+  wakeupSource + scheduledTaskId.
+- Per-request detail on the assistant entry, not in the message:
+  requestedModel, advisorModel, thinkingDurationMs, attributionSkill /
+  attributionPlugin / attributionMcpServer / attributionMcpTool (plain
+  strings), and requestRef - the id of the `api-request` record holding the
+  request's shapeHash (and its full content, which is never stored).
+  usage.iterations is a list, one element per sampling iteration.
+- Session-level records, none with a promptId and most with no timestamp:
+  cost-state, custom-title, ai-title, session-owner, pr-link, derived-from,
+  and the system subtypes turn_duration and stop_hook_summary.
+- A forked session repeats some of its parent's assistant entries under its
+  own sessionId with the same requestId; those copies (and only they) carry
+  requestSessionId naming the parent.
 
 Sources: by default this reads every Claude directory `sources.py` can find -
 the primary ~/.claude, sibling .claude* directories, any configured extra
@@ -62,8 +80,17 @@ PROJECTS_ROOT = os.path.join(sources.primary_dir(), "projects")
 
 # origin.kind values meaning "a person typed this". Anything else on a modern
 # transcript is a harness-injected turn whose usage folds into the prompt that
-# caused it.
+# caused it - with one exception, see is_human_origin().
 HUMAN_ORIGINS = frozenset({"human"})
+
+# A plugin that hosts its own chat window hands what the person typed there to
+# the CLI as {"kind": "plugin", "name": "<plugin>", "asUser": true}. That is a
+# person's prompt delivered through a plugin, and on the machine this was
+# checked against it was 569 of 611 plugin-origin turns in a month - all of
+# which were being filed as injected, so their usage folded into whatever
+# human prompt came before. A plugin turn *without* asUser is the plugin
+# talking on its own account and stays injected.
+PLUGIN_ORIGIN = "plugin"
 
 # origin.kind values that prove a file was written by a CLI that marks human
 # prompts, so a file holding one is read as modern even when no person ever
@@ -71,9 +98,19 @@ HUMAN_ORIGINS = frozenset({"human"})
 # may never see a human prompt; read as legacy, its origin-less user entries
 # (command output, interruption notices) were candidates for "human prompt"
 # by shape. Every real file carrying a peer marker also marks its human
-# prompts. task-notification is deliberately absent: older files carried it
-# on notifications while their prompts had no marker at all.
-MODERN_ORIGINS = HUMAN_ORIGINS | frozenset({"peer"})
+# prompts. "plugin" appeared in 2.1.317, a hundred builds after "human"
+# (2.1.209), and 93 real files carry it with no human marker at all - a
+# session driven entirely through a plugin's window. task-notification is
+# deliberately absent: older files carried it on notifications while their
+# prompts had no marker at all.
+MODERN_ORIGINS = HUMAN_ORIGINS | frozenset({"peer", PLUGIN_ORIGIN})
+
+# wakeupSource on a user turn: a timer fired it, not a person. The CLI's own
+# vocabulary (read out of 2.1.334) is these three; schedule_wakeup was seen on
+# a real cron fire, alongside scheduledTaskId. Mapped onto KNOWN_KINDS; a
+# value not listed here is still a timer, which is what "scheduled" means.
+WAKEUP_KINDS = {"loop_wakeup": "loop", "schedule_wakeup": "scheduled",
+                "host_initiator": "scheduled"}
 
 # promptSource values the harness uses for turns it generated itself.
 SYSTEM_PROMPT_SOURCES = frozenset({"system"})
@@ -135,6 +172,7 @@ KIND_PREFIXES = (
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 
 _REQ_OUT = db.REQUEST_COLS.index("output_tokens")
+_REQ_SHAPE = db.REQUEST_COLS.index("shape_hash")
 _TC = {name: i for i, name in enumerate(db.TOOL_CALL_COLS)}
 _TC_RESULT_BYTES = _TC["result_bytes"]
 _TC_IS_ERROR = _TC["is_error"]
@@ -243,9 +281,26 @@ def prompt_text(msg):
     return "\n".join(i for i in inner if i)
 
 
+def is_human_origin(origin):
+    """Does this origin marker say a person typed the turn?"""
+    if not isinstance(origin, dict):
+        return False
+    kind = origin.get("kind")
+    if kind in HUMAN_ORIGINS:
+        return True
+    return kind == PLUGIN_ORIGIN and origin.get("asUser") is True
+
+
 def prompt_kind(entry, text=None):
     """One of KNOWN_KINDS for a user turn."""
+    # A timer-fired turn says so on the entry itself, and carries no origin
+    # and no text opener: it is the scheduled task's prompt, verbatim.
+    wakeup = entry.get("wakeupSource")
+    if wakeup or entry.get("scheduledTaskId"):
+        return WAKEUP_KINDS.get(wakeup, "scheduled")
     origin = entry.get("origin")
+    if is_human_origin(origin):
+        return "human"
     if isinstance(origin, dict) and origin.get("kind"):
         kind = str(origin["kind"])
         kind = ORIGIN_KIND_ALIASES.get(kind, kind)
@@ -308,10 +363,24 @@ def has_tool_result(msg):
 # quote, so "tool_use_id" alone does not match), "tool_result" (a result, for
 # its size and error flag), filePath (an edit result), origin (a prompt on a
 # modern transcript), the attachment carrying the running context reading, a
-# compaction marker, or a file-history record. Everything else - ai-title,
-# last-prompt, queue-operation, atis-latch - is decoded only to be thrown
-# away. The test is deliberately over-inclusive: it may keep a line that turns
-# out to be irrelevant, but it can never drop one that mattered.
+# compaction marker, a file-history record, or one of the session-level
+# records consumed since v11: a timer-fired turn (wakeupSource /
+# scheduledTaskId, which carry no origin), the session's cost-state, titles,
+# owner, PR links and lineage, the api-request record whose shapeHash a
+# request is joined to, and the turn_duration / stop_hook_summary system
+# records. sessionKind is deliberately not a key: it rides on every entry of
+# a background session, so keying on it would make the parser see that
+# session's origin-less user turns (command output, caveats), which it never
+# sees in any other modern session - one session read by different rules.
+# It is read from the lines that pass anyway: every request and every
+# origin-marked prompt carries it. '"api-request"' keeps its closing quote so
+# the far larger api-request-blob and api-request-shape records (which this
+# never reads, and which carry full request content) are not decoded for it,
+# and _SKIP_PREFIXES below turns them away outright. Everything else -
+# last-prompt, queue-operation, atis-latch, mode, data-flow-records - is
+# decoded only to be thrown away. The test is deliberately over-inclusive: it
+# may keep a line that turns out to be irrelevant, but it can never drop one
+# that mattered.
 # Ordered by where the key sits in a line, not by importance: a tool_result
 # carrying a whole file is megabytes long and its marker is in the first few
 # hundred characters, so testing for it first turns the most expensive lines
@@ -319,7 +388,10 @@ def has_tool_result(msg):
 _RELEVANT_KEYS = ('"tool_result"', '"requestId"', '"tool_use"', '"origin"',
                   '"filePath"', '"total_tokens_reminder"',
                   '"isCompactSummary"', '"compactMetadata"',
-                  '"compact-boundary"', '"file-history-')
+                  '"compact-boundary"', '"file-history-',
+                  '"wakeupSource"', '"scheduledTaskId"', '"api-request"', '"cost-state"', '"custom-title"',
+                  '"ai-title"', '"session-owner"', '"pr-link"',
+                  '"derived-from"', '"turn_duration"', '"stop_hook_summary"')
 
 # Every marker above appears within the entry's own envelope, ahead of any
 # large payload, on every transcript seen. The head is therefore enough to
@@ -329,8 +401,18 @@ _RELEVANT_KEYS = ('"tool_result"', '"requestId"', '"tool_use"', '"origin"',
 # large tree is hundreds of megabytes of memcpy to answer a yes/no question.
 _HEAD = 4096
 
+# Records that are never read, recognised by their opening bytes and turned
+# away before any key search. They are the request content the CLI keeps for
+# its own replay - 180 MB of a 900 MB tree on the machine this was measured
+# on - and their payload is conversation text, so it routinely contains
+# '"tool_use"' and similar and would otherwise be decoded in full for nothing.
+# Nothing in them is consumed: no timestamp, cwd, prompt or usage.
+_SKIP_PREFIXES = ('{"type":"api-request-blob"', '{"type":"api-request-shape"')
+
 
 def relevant(line):
+    if line.startswith(_SKIP_PREFIXES):
+        return False
     for key in _RELEVANT_KEYS:
         if line.find(key, 0, _HEAD) >= 0:
             return True
@@ -433,6 +515,30 @@ def canon_model(raw):
     return hit
 
 
+def _str_or_none(value):
+    """A string field as stored: the attribution* fields are plain strings
+    on every real entry; anything else is not trusted to be one."""
+    return value if isinstance(value, str) and value else None
+
+
+def _int_or_none(value):
+    return value if type(value) is int else None
+
+
+def model_name(raw):
+    """A model id as the `model` column spells it: canonical when known.
+
+    Used for requestedModel and advisorModel too, so comparing either with
+    `model` means something: a Bedrock profile id and its plain Anthropic id
+    are one model, not a substitution. canonical_model() keeps a `[1m]`
+    suffix, which is part of what was asked for, and returns nothing for a
+    gateway model (`deepseek/...`), which is then kept exactly as written.
+    """
+    if not isinstance(raw, str) or not raw:
+        return None
+    return canon_model(raw)[0] or raw
+
+
 class Rows:
     """Rows accumulated for one transcript, written in one executemany each.
 
@@ -445,10 +551,17 @@ class Rows:
     Tool calls are keyed the same way and for the same reason: the size and
     error flag of a result arrive on a later line than the call itself, so the
     row has to still be reachable when they do.
+
+    shapes / refs join a request to its `api-request` record: the assistant
+    entry's requestRef is that record's id. The record has always come first
+    on real transcripts, but the join is made at flush, so the order is not
+    relied on. copied holds the tool_use ids of entries copied in from another
+    session (see handle_assistant), whose results must not be filed here.
     """
 
     __slots__ = ("prompts", "requests", "tool_calls", "edits", "agents",
-                 "events", "pending_agents")
+                 "events", "pending_agents", "shapes", "refs", "copied",
+                 "cli_cost", "pr_links")
 
     def __init__(self):
         self.prompts = []
@@ -458,14 +571,37 @@ class Rows:
         self.agents = {}
         self.events = []
         self.pending_agents = {}
+        self.shapes = {}
+        self.refs = {}
+        self.copied = set()
+        self.cli_cost = {}
+        self.pr_links = {}
+
+    def _join_shapes(self):
+        """Put each request's shapeHash on it, via requestRef."""
+        for rid, ref in self.refs.items():
+            shape = self.shapes.get(ref)
+            row = self.requests.get(rid)
+            if shape and row is not None and row[_REQ_SHAPE] != shape:
+                self.requests[rid] = (row[:_REQ_SHAPE] + (shape,)
+                                      + row[_REQ_SHAPE + 1:])
 
     def flush(self, con):
         if self.prompts:
             db.upsert_prompts(con, self.prompts)
             del self.prompts[:]
         if self.requests:
+            self._join_shapes()
             db.insert_requests_jsonl(con, self.requests.values())
             self.requests.clear()
+        self.refs.clear()
+        self.shapes.clear()
+        if self.cli_cost:
+            db.upsert_cli_cost(con, self.cli_cost.values())
+            self.cli_cost.clear()
+        if self.pr_links:
+            db.insert_pr_links(con, self.pr_links.values())
+            self.pr_links.clear()
         if self.tool_calls:
             db.insert_tool_calls(con, self.tool_calls.values())
             self.tool_calls.clear()
@@ -500,7 +636,7 @@ def is_human_prompt(entry, legacy=False):
         return False
     origin = entry.get("origin")
     if isinstance(origin, dict):
-        return origin.get("kind") in HUMAN_ORIGINS
+        return is_human_origin(origin)
     if not legacy or entry.get("isSidechain"):
         return False
     msg = entry.get("message") or {}
@@ -542,9 +678,28 @@ def handle_assistant(rows, entry, prompt_id, session_id, agent=None,
     switches= a SwitchTracker for the session's main conversation; it turns a
     change of model, effort or speed between consecutive requests into a
     session_event, which is what later explains a cache miss.
+
+    An entry carrying `requestSessionId` that names another session is a copy:
+    a forked session starts with some of its parent's turns, written again
+    under the fork's own sessionId with the same requestId. On real
+    transcripts the field appears on those copies and nowhere else (137
+    entries, every one naming the fork's parent). The request belongs to the
+    session that made it and is read from that session's transcript, so the
+    copy is skipped - otherwise whichever of the two files was ingested last
+    took the request, and a fork read after its parent claimed its usage.
     """
     msg = entry.get("message") or {}
+    origin_session = entry.get("requestSessionId")
+    if origin_session and origin_session != session_id:
+        for blk in msg.get("content") or []:
+            if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                rows.copied.add(blk.get("id"))
+        return
     ts = entry.get("timestamp")
+    # The request whose response asked for these calls. Each content block of
+    # a streamed response is its own entry, but every one carries the
+    # request's requestId, so a call is tied to it whichever block it rode.
+    rid = entry.get("requestId") or None
     for blk in msg.get("content") or []:
         if not (isinstance(blk, dict) and blk.get("type") == "tool_use"
                 and blk.get("id")):
@@ -561,7 +716,7 @@ def handle_assistant(rows, entry, prompt_id, session_id, agent=None,
         # and error flag can be filled in when its line arrives.
         rows.tool_calls[blk["id"]] = [
             blk["id"], prompt_id, session_id, ts, name, agent, "jsonl", detail,
-            input_bytes, None, None, None, None]
+            input_bytes, None, None, None, None, rid]
         if name == "Agent" and isinstance(inp, dict):
             # The launch knows what was asked for; the result (below) knows
             # which agent id and model it actually got.
@@ -569,7 +724,6 @@ def handle_assistant(rows, entry, prompt_id, session_id, agent=None,
                 inp.get("subagent_type"), inp.get("model"),
                 inp.get("description"), prompt_id, session_id, ts)
     usage = msg.get("usage")
-    rid = entry.get("requestId")
     if not usage or not rid:
         return
     out_t = usage.get("output_tokens", 0) or 0
@@ -598,12 +752,25 @@ def handle_assistant(rows, entry, prompt_id, session_id, agent=None,
     # server_tool_use is a map of counters (web_search_requests,
     # web_fetch_requests, ...); the total is what the dashboard charts, and
     # summing keeps a counter added later from being silently dropped.
-    server_calls = None
+    server_calls = searches = None
     if stu:
         server_calls = 0
         for value in stu.values():
             if type(value) is int:
                 server_calls += value
+        # Searches on their own, because only they carry a per-use fee.
+        value = stu.get("web_search_requests")
+        searches = value if type(value) is int else None
+    # usage.iterations is a list with one element per sampling iteration;
+    # its length is what is kept. An empty list is a measured zero.
+    iters = usage.get("iterations")
+    iterations = len(iters) if isinstance(iters, list) else None
+    thinking_ms = entry.get("thinkingDurationMs")
+    if type(thinking_ms) is not int:
+        thinking_ms = None
+    ref = entry.get("requestRef")
+    if ref:
+        rows.refs[rid] = ref
     # Tuple order is db.REQUEST_COLS.
     rows.requests[rid] = (
         rid, prompt_id, session_id, ts, model,
@@ -616,7 +783,16 @@ def handle_assistant(rows, entry, prompt_id, session_id, agent=None,
         effort, speed, otd.get("thinking_tokens"),
         msg.get("stop_reason"), server_calls,
         usage.get("service_tier"), usage.get("inference_geo"),
-        inp_t + read_t + create_t, None, None)
+        inp_t + read_t + create_t, None, None,
+        # v11. shape_hash is joined in at flush (Rows._join_shapes) and
+        # parent_agent_id after the tree (fill_parent_agents).
+        searches, model_name(entry.get("requestedModel")),
+        model_name(entry.get("advisorModel")), thinking_ms, iterations,
+        None, None,
+        _str_or_none(entry.get("attributionSkill")),
+        _str_or_none(entry.get("attributionPlugin")),
+        _str_or_none(entry.get("attributionMcpServer")),
+        _str_or_none(entry.get("attributionMcpTool")))
     if switches is not None and agent is None:
         switches.note(rows, rid, ts, prompt_id, model, effort, speed)
 
@@ -726,13 +902,22 @@ def handle_agent_result(rows, entry, session_id):
         if isinstance(blk, dict) and blk.get("type") == "tool_result":
             tuid = blk.get("tool_use_id")
             break
+    if tuid in rows.copied:
+        return
     pending = rows.pending_agents.get(tuid) or (None,) * 6
     subagent_type, requested, description, prompt_id, sess, ts = pending
     agent_id = result["agentId"]
+    # A launch that ran to completion in the foreground also reports what it
+    # spent (totalDurationMs / totalToolUseCount / totalTokens); a background
+    # launch returns before it has spent anything and carries none of them.
     rows.agents[agent_id] = (
         agent_id, sess or session_id, prompt_id, ts or entry.get("timestamp"),
-        subagent_type, requested, result.get("resolvedModel"),
-        result.get("description") or description, tuid, "jsonl")
+        subagent_type or _str_or_none(result.get("agentType")), requested,
+        result.get("resolvedModel"),
+        result.get("description") or description, tuid, "jsonl",
+        _int_or_none(result.get("totalDurationMs")),
+        _int_or_none(result.get("totalToolUseCount")),
+        _int_or_none(result.get("totalTokens")))
 
 
 def handle_attachment(rows, entry, prompt_id, session_id):
@@ -799,7 +984,7 @@ def handle_tool_result(rows, entry, prompt_id, session_id, agent=None):
         if isinstance(b, dict) and b.get("type") == "tool_result":
             tuid = b.get("tool_use_id")
             break
-    if not tuid:
+    if not tuid or tuid in rows.copied:
         return
     add = rem = chars = 0
     patch = r.get("structuredPatch") or []
@@ -850,10 +1035,13 @@ class SessionInfo:
     """
 
     __slots__ = ("git_branch", "cli_version", "entrypoint", "permission_mode",
-                 "first_ts", "last_ts")
+                 "first_ts", "last_ts", "session_kind")
+    # session_kind is the entries' sessionKind ("bg", a background session,
+    # is the only value seen); the first one in the file is kept.
     _FIELDS = (("git_branch", "gitBranch"), ("cli_version", "version"),
                ("entrypoint", "entrypoint"),
-               ("permission_mode", "permissionMode"))
+               ("permission_mode", "permissionMode"),
+               ("session_kind", "sessionKind"))
 
     def __init__(self):
         for name in self.__slots__:
@@ -882,6 +1070,10 @@ class SessionInfo:
         value = get("permissionMode")
         if value:
             self.permission_mode = value
+        if self.session_kind is None:
+            value = get("sessionKind")
+            if isinstance(value, str) and value:
+                self.session_kind = value
 
 
 def record_injected_prompt(rows, entry, session, project, last_human):
@@ -981,6 +1173,200 @@ def note_file_history(fh, entry):
             record["names"][version] = backup["backupFileName"]
 
 
+# Claude Code's own rule for a projects folder name, read out of the CLI
+# (2.1.334): every character outside [a-zA-Z0-9] becomes "-", and a result
+# longer than 200 characters is cut to 200 and suffixed "-<hash>".
+_NON_ALNUM = re.compile(r"[^a-zA-Z0-9]")
+FOLDER_NAME_MAX = 200
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]--")
+
+
+def encode_cwd(cwd):
+    """The projects-folder name Claude Code gives a directory, untruncated."""
+    return _NON_ALNUM.sub("-", cwd)
+
+
+def project_for(folder, cwd):
+    """The project a main transcript belongs to.
+
+    The folder name is the CLI's encoding of the directory a session was
+    launched in, and it stays the answer whenever it agrees with the
+    session's recorded cwd. It does not always match the cwd's encoding
+    exactly, and on real transcripts every mismatch was one of these:
+      - case: the folder was named from a lower-case drive letter
+        (`y--src-app`) while every cwd is recorded as `Y:\\src\\app`;
+      - another spelling of the same place: launched through a UNC path
+        (`--HOST-share-src-app`) while the cwd is recorded on the mapped
+        drive (`Y:\\src\\app`) - the folder still ends with the same path;
+      - a worktree, or a cd into a subdirectory, after the first entry.
+    Renaming those would move whole projects for no gain. The cwd decides
+    only when the folder cannot be an encoding of it: a name over 200
+    characters, which the CLI truncated and hashed, or a name pinned by
+    CLAUDE_CODE_PROJECT_DIR_NAME, which need not resemble the path at all.
+    Worktrees are folded into their repository either way.
+    """
+    name = db.project_from_folder(folder)
+    if not cwd:
+        return name
+    derived = db.project_from_folder(encode_cwd(cwd))
+    if not derived or derived == name:
+        return name
+    low, want = name.lower(), derived.lower()
+    if low == want or want.startswith(low + "-"):
+        return name                     # drive-letter case; cwd beneath it
+    tail = _DRIVE_PREFIX.sub("", want).strip("-")
+    if len(folder) <= FOLDER_NAME_MAX and tail and low.endswith("-" + tail):
+        return name                     # the same path reached another way
+    return derived
+
+
+def _ms(value):
+    """A duration or epoch in milliseconds, as an int, or None."""
+    if type(value) is int:
+        return value
+    if type(value) is float:
+        return int(round(value))
+    return None
+
+
+def cost_state_row(entry, session):
+    """A cli_cost row (db.CLI_COST_COLS order) from a `cost-state` record.
+
+    What the record is, established on real transcripts (151 sessions):
+    the CLI's running total for the session, written at process exit (in
+    pairs, identical), never in a subagent's file. It only grows: no session
+    had a record lower than an earlier one. It survives a resume - startTime
+    stays the session's first and the next process continues from the last
+    total - but only from the last *written* record: a process that ended
+    without writing one (killed, crashed) is missing from every later total.
+    So it is a lower bound on the session's spend, exact when every run wrote
+    one. It includes subagent usage. For a model the CLI cannot price (a
+    gateway model) it sets hasUnknownModelCost and still reports a costUSD,
+    at a fallback rate - so that model's figure is the CLI's guess too.
+    """
+    total = entry.get("totalCostUSD")
+    if type(total) not in (int, float):
+        return None
+    usage = entry.get("modelUsage")
+    unknown = entry.get("hasUnknownModelCost")
+    return (session, float(total),
+            _encode_compact(usage) if isinstance(usage, dict) else None,
+            _ms(entry.get("totalAPIDuration")),
+            _ms(entry.get("totalToolDuration")),
+            _ms(entry.get("totalDuration")),
+            _int_or_none(entry.get("totalLinesAdded")),
+            _int_or_none(entry.get("totalLinesRemoved")),
+            None if unknown is None else int(bool(unknown)),
+            _ms(entry.get("startTime")), "cost-state")
+
+
+def lineage(entry, session):
+    """(parent_session_id, via) from a `derived-from` record, or (None, None).
+
+    `sessions` is the session's ancestry, oldest first, and grows as things
+    happen to it: [{"type": "claude_code_session", "id": ..., "via": ...}].
+    via is one of clear / compact / fork / resume / subprocess on real
+    transcripts. Entries naming this session itself (a resume, a compaction
+    of its own) say where it continued, not where it came from; the parent
+    is the latest entry naming another session.
+    """
+    items = entry.get("sessions")
+    if not isinstance(items, list):
+        return None, None
+    for item in reversed(items):
+        if not isinstance(item, dict):
+            continue
+        sid = item.get("id")
+        if isinstance(sid, str) and sid and sid != session:
+            return sid, _str_or_none(item.get("via"))
+    return None, None
+
+
+def stop_hook_detail(entry):
+    """NULL when the stop hooks all succeeded, else a one-line summary.
+
+    hookErrors was an empty list on every real record (1,235 of them), so
+    the shape of an error is not known: a string is taken as written, an
+    object by its usual message fields, anything else as compact JSON.
+    """
+    errors = entry.get("hookErrors")
+    if not isinstance(errors, list) or not errors:
+        return None
+    first = errors[0]
+    if isinstance(first, dict):
+        text = (first.get("error") or first.get("message")
+                or first.get("stderr") or _encode_compact(first))
+    else:
+        text = str(first)
+    text = " ".join(str(text).split())[:200]
+    return "%d error%s: %s" % (len(errors), "" if len(errors) == 1 else "s",
+                               text)
+
+
+def handle_session_record(rows, meta, entry, etype, session, prompt_id):
+    """Records about the session rather than a turn. True if consumed.
+
+    meta collects db.set_session_fields() keyword arguments for the file,
+    written once at the end; set_session_fields() itself decides which
+    values replace and which only fill.
+    """
+    if etype == "api-request":
+        # Only the hash is kept. The record also carries the request's
+        # parameters and content, which this project never stores.
+        rid, shape = entry.get("id"), entry.get("shapeHash")
+        if isinstance(rid, str) and isinstance(shape, str):
+            rows.shapes[rid] = shape
+    elif etype == "cost-state":
+        row = cost_state_row(entry, session)
+        seen = rows.cli_cost.get(session)
+        if row and (seen is None or row[1] >= seen[1]):
+            rows.cli_cost[session] = row
+    elif etype == "custom-title":
+        title = _str_or_none(entry.get("customTitle"))
+        if title:
+            meta["custom_title"] = title
+    elif etype == "ai-title":
+        title = _str_or_none(entry.get("aiTitle"))
+        if title:
+            meta["ai_title"] = title
+    elif etype == "session-owner":
+        for key, field in (("account_uuid", "accountUuid"),
+                           ("org_uuid", "organizationUuid")):
+            if not meta.get(key):
+                meta[key] = _str_or_none(entry.get(field))
+    elif etype == "pr-link":
+        url = _str_or_none(entry.get("prUrl"))
+        if url:
+            rows.pr_links[url] = (session, url,
+                                  _int_or_none(entry.get("prNumber")),
+                                  _str_or_none(entry.get("prRepository")),
+                                  entry.get("timestamp"))
+    elif etype == "derived-from":
+        if not meta.get("parent_session_id"):
+            parent, via = lineage(entry, session)
+            if parent:
+                meta["parent_session_id"] = parent
+                meta["derived_via"] = via
+    elif etype == "system":
+        sub = entry.get("subtype")
+        ts = entry.get("timestamp")
+        if sub == "turn_duration":
+            # A subagent's own turns are not the session's; none were seen
+            # in a main file, but an older layout interleaved them.
+            ms = _ms(entry.get("durationMs"))
+            if ms is not None and not entry.get("isSidechain"):
+                rows.events.append((session, prompt_id, ts, "turn", None, ms))
+        elif sub == "stop_hook_summary":
+            count = _int_or_none(entry.get("hookCount"))
+            rows.events.append((session, prompt_id, ts, "stop_hooks",
+                                stop_hook_detail(entry), count))
+        else:
+            return False
+    else:
+        return False
+    return True
+
+
 def ingest_main_file(con, path, label="", project_override=None, fh_maps=None):
     """Ingest one main transcript.
 
@@ -993,10 +1379,11 @@ def ingest_main_file(con, path, label="", project_override=None, fh_maps=None):
     fh_maps= a dict the caller collects file-version bookkeeping into, keyed by
     session id, for the file-history pass at the end of the tree.
     """
+    stem, bare = session_stem(path)
+    session, legacy, cwd = scan_header(path, stem)
     project = qualify(label, project_override or
-                      os.path.basename(os.path.dirname(path)))
-    session, legacy, cwd = scan_header(
-        path, os.path.splitext(os.path.basename(path))[0])
+                      project_for(os.path.basename(os.path.dirname(path)),
+                                  cwd))
     # A session has one project, but the folder a transcript sits in is named
     # after the cwd as typed, and one session resumed through a mapped drive
     # and through its UNC path lands in two folders. Prompts used to take the
@@ -1020,6 +1407,10 @@ def ingest_main_file(con, path, label="", project_override=None, fh_maps=None):
     # injected turns still fold into it through canonical_id.
     current_pid = None
     last_human = None
+    meta = {}
+    # Plugin-typed prompts already stored as injected by an older parse; see
+    # promote_plugin_prompts().
+    plugin_prompts = []
     try:
         f = open(path, encoding="utf-8", errors="replace")
     except OSError:
@@ -1045,6 +1436,9 @@ def ingest_main_file(con, path, label="", project_override=None, fh_maps=None):
                 if fh is not None:
                     note_file_history(fh, e)
                 continue
+            if etype not in ("user", "assistant") and handle_session_record(
+                    rows, meta, e, etype, session, current_pid):
+                continue
             if is_human_prompt(e, legacy):
                 # promptId is universal on the transcripts seen so far; uuid is
                 # the fallback for any older build that predates it, and is
@@ -1057,6 +1451,10 @@ def ingest_main_file(con, path, label="", project_override=None, fh_maps=None):
                          e.get("timestamp"),
                          text, "jsonl", 0, None, "human"))
                     last_human = (current_pid, e.get("timestamp"))
+                    origin = e.get("origin")
+                    if (isinstance(origin, dict)
+                            and origin.get("kind") == PLUGIN_ORIGIN):
+                        plugin_prompts.append(current_pid)
                     _note_compaction(rows, e, session, current_pid, text)
             elif etype == "assistant" and current_pid:
                 handle_assistant(rows, e, current_pid, session,
@@ -1079,17 +1477,75 @@ def ingest_main_file(con, path, label="", project_override=None, fh_maps=None):
                 _note_compaction(rows, e, session, current_pid)
             else:
                 _note_compaction(rows, e, session, current_pid)
+    refold = []
+    if plugin_prompts:
+        typed = set(plugin_prompts)
+        refold = [(row[7], row[0]) for row in rows.prompts
+                  if row[6] and row[7] in typed]
     rows.flush(con)
+    promote_plugin_prompts(con, plugin_prompts, refold)
     # One session row per transcript instead of one per line: the project, cwd
     # and label are the same for every entry in the file, and upsert_session
-    # keeps the first cwd it is given anyway.
+    # keeps the first cwd it is given anyway. A file whose name is not the
+    # bare session id (an orphaned branch) does not get to be the session's
+    # transcript_path: the real transcript is.
     db.upsert_session(con, session, project=project,
                       cwd=None if project_override else cwd,
                       source_label=label, git_branch=info.git_branch,
                       cli_version=info.cli_version, entrypoint=info.entrypoint,
                       permission_mode=info.permission_mode,
-                      transcript_path=path, first_ts=info.first_ts,
-                      last_ts=info.last_ts)
+                      transcript_path=path if bare else None,
+                      first_ts=info.first_ts, last_ts=info.last_ts)
+    if info.session_kind:
+        meta["session_kind"] = info.session_kind
+    if meta:
+        db.set_session_fields(con, session, **meta)
+
+
+# A prompt the transcript marks as typed through a plugin's window, written as
+# a harness turn by an ingester that predates is_human_origin(). The prompts
+# upsert can raise `injected` but never lower it, and keeps the first
+# canonical_id it saw (both right for every other source of a prompt row), so
+# a re-parse alone would leave these rows half-corrected: kind 'human' and
+# still folded into the prompt before them. The origin marker is the
+# transcript stating who typed the turn, so this undoes exactly that, for
+# exactly these ids, and nothing else.
+_PROMOTE_SQL = """UPDATE prompts SET injected = 0, canonical_id = NULL,
+                                     kind = 'human'
+                  WHERE prompt_id = ?
+                    AND (injected <> 0 OR canonical_id IS NOT NULL
+                         OR kind IS NOT 'human')"""
+
+# The other half of the same repair: a harness turn that came after a
+# plugin-typed prompt was folded into the human prompt *before* it, and
+# canonical_id keeps the first value it was given. Re-pointed only where this
+# transcript says the turn folds into a prompt it has just promoted (237 such
+# turns on the machine this was written against; a fresh ingest agrees).
+_REFOLD_SQL = """UPDATE prompts SET canonical_id = ?
+                 WHERE prompt_id = ? AND injected <> 0
+                   AND canonical_id IS NOT ?"""
+
+
+def promote_plugin_prompts(con, prompt_ids, refold=()):
+    """prompt_ids: plugin-typed prompts; refold: (canonical, prompt_id)
+    pairs for injected turns this transcript folds into one of them."""
+    if prompt_ids:
+        con.executemany(_PROMOTE_SQL, ((pid,) for pid in prompt_ids))
+    if refold:
+        con.executemany(_REFOLD_SQL, ((c, p, c) for c, p in refold))
+
+
+def session_stem(path):
+    """(fallback session id, is the file named after the session).
+
+    The session id normally comes from the entries (scan_header); the file
+    name is only the fallback, and only its id part is: Claude Code's
+    documentation describes set-aside copies named
+    `<session>.orphaned-<ts>-<suffix>.jsonl`, whose stem is not an id.
+    """
+    stem = os.path.splitext(os.path.basename(path))[0]
+    head = stem.split(".", 1)[0]
+    return head, head == stem
 
 
 def _note_compaction(rows, entry, session, prompt_id, text=None):
@@ -1100,33 +1556,48 @@ def _note_compaction(rows, entry, session, prompt_id, text=None):
 
 
 def agent_id_from_path(path):
-    """The CLI's agentId, from `.../subagents/agent-<agentId>.jsonl`.
+    """The CLI's agentId, from `.../subagents/[...]/agent-<agentId>.jsonl`.
 
     Stored without the filename's prefix so `agents.agent_id` and the
-    `agent_name` on requests, tool calls and edits are the same string.
+    `agent_name` on requests, tool calls and edits are the same string. The
+    CLI's own parser is `^agent-(.+)\\.jsonl$` on the last path component,
+    whatever directories sit between it and `subagents`.
     """
     stem = os.path.splitext(os.path.basename(path))[0]
     return stem[6:] if stem.startswith("agent-") else stem
 
 
+def session_from_subagent_path(path):
+    """The session folder above the nearest `subagents` directory, or None.
+
+    The layout is <project>/<session>/subagents/agent-<id>.jsonl, and the
+    CLI also nests files below `subagents` (workflows/<runId>/,
+    remote-agents/), so the parent directory is not always `subagents`.
+    """
+    parts = os.path.normpath(os.path.abspath(path)).split(os.sep)
+    for i in range(len(parts) - 2, 0, -1):
+        if parts[i] == "subagents":
+            return parts[i - 1] or None
+    return None
+
+
 def ingest_subagent_file(con, path):
+    """Ingest one subagent transcript. Returns its session id, or None."""
     agent = agent_id_from_path(path)
     pid, session = subagent_header(path)
     if not pid:
-        return
+        return None
     if not session:
         # No entry named its session. The current layout still says it in
         # the path; the old flat one does not, and NULL is more honest than
         # filing the work under the folder's name.
-        parent = os.path.dirname(os.path.abspath(path))
-        session = (os.path.basename(os.path.dirname(parent))
-                   if os.path.basename(parent) == "subagents" else None)
+        session = session_from_subagent_path(path)
     rows = Rows()
     subagent_type = resolved = None
     try:
         f = open(path, encoding="utf-8", errors="replace")
     except OSError:
-        return
+        return None
     with f:
         for line in f:
             if not relevant(line):
@@ -1134,22 +1605,58 @@ def ingest_subagent_file(con, path):
             e = _loads(line)
             if not isinstance(e, dict):
                 continue
-            if e.get("type") == "assistant":
+            etype = e.get("type")
+            if etype == "assistant":
                 # attributionAgent is the subagent_type ("general-purpose"),
                 # which is worth having even when the launch record is gone.
                 subagent_type = subagent_type or e.get("attributionAgent")
                 resolved = resolved or (e.get("message") or {}).get("model")
                 handle_assistant(rows, e, e.get("promptId") or pid, session,
                                  agent=agent)
-            elif e.get("type") == "user":
+            elif etype == "user":
                 handle_tool_result_blocks(rows, e)
                 if e.get("toolUseResult") is not None:
                     handle_tool_result(rows, e, e.get("promptId") or pid,
                                        session, agent=agent)
+                    # A subagent that launches its own subagent gets the
+                    # launch result here, exactly as a main transcript does;
+                    # it is what ties the child to the tool call (and so to
+                    # this agent, its parent).
+                    handle_agent_result(rows, e, session)
+            elif etype == "api-request":
+                handle_session_record(rows, {}, e, etype, session, None)
     # Fills only what the launch record did not already establish.
     rows.agents[agent] = (agent, session, pid, None, subagent_type, None,
                           resolved, None, None, "subagent-file")
     rows.flush(con)
+    return session
+
+
+# A subagent launched by another subagent: its requests name the launching
+# agent. The transcript never says so on the request itself, but it records
+# both halves of the join - agents.tool_use_id is the Agent call that started
+# the child, and tool_calls.agent_name is whoever made that call (NULL on the
+# main thread, which is not an agent and leaves the column NULL). Fill-only,
+# so OTel's own value, where it sent one, is never replaced. Run after a whole
+# tree rather than per file, because the parent's file and the child's are
+# read in path order, which says nothing about which launched which.
+_PARENT_AGENT_SQL = """UPDATE api_requests SET parent_agent_id = (
+        SELECT t.agent_name FROM agents a
+        JOIN tool_calls t ON t.tool_use_id = a.tool_use_id
+        WHERE a.agent_id = api_requests.agent_name)
+    WHERE session_id IN (%s) AND agent_name IS NOT NULL
+      AND parent_agent_id IS NULL
+      AND EXISTS (SELECT 1 FROM agents a
+                  JOIN tool_calls t ON t.tool_use_id = a.tool_use_id
+                  WHERE a.agent_id = api_requests.agent_name
+                    AND t.agent_name IS NOT NULL
+                    AND t.agent_name <> api_requests.agent_name)"""
+
+
+def fill_parent_agents(con, sessions):
+    """Set parent_agent_id on nested subagents' requests in these sessions."""
+    for chunk in _chunks(sorted(s for s in sessions if s)):
+        con.execute(_PARENT_AGENT_SQL % ",".join("?" * len(chunk)), chunk)
 
 
 def is_subagent_transcript(path):
@@ -1182,7 +1689,7 @@ def ingest_file(con, path, label="", project_override=None):
     """
     fh_maps = {}
     if is_subagent_transcript(path):
-        ingest_subagent_file(con, path)
+        fill_parent_agents(con, [ingest_subagent_file(con, path)])
     else:
         ingest_main_file(con, path, label, project_override, fh_maps)
     mark_ingested(con, path)
@@ -1195,6 +1702,7 @@ def ingest_tree(con, projects_dir, label="", force=False, project_override=None)
     """Ingest every transcript under one `projects/` directory."""
     scanned = ingested = failed = 0
     fh_maps = {}
+    agent_sessions = set()
     pattern = os.path.join(projects_dir, "**", "*.jsonl")
     for path in sorted(glob.glob(pattern, recursive=True)):
         scanned += 1
@@ -1211,7 +1719,7 @@ def ingest_tree(con, projects_dir, label="", force=False, project_override=None)
             # prompt) and took over its parent session's transcript_path,
             # branch and version.
             if is_subagent_transcript(path):
-                ingest_subagent_file(con, path)
+                agent_sessions.add(ingest_subagent_file(con, path))
             else:
                 ingest_main_file(con, path, label, project_override, fh_maps)
         except Exception as exc:
@@ -1234,6 +1742,7 @@ def ingest_tree(con, projects_dir, label="", force=False, project_override=None)
         # restarted under it) keeps everything already parsed instead of
         # rolling back an hour of work.
         con.commit()
+    fill_parent_agents(con, agent_sessions)
     recover_file_history(con, os.path.dirname(os.path.abspath(projects_dir)),
                          fh_maps)
     con.commit()

@@ -37,21 +37,30 @@ class TableState(unittest.TestCase):
             "CACHE_READ_MULT_BY_MODEL": dict(pricing.CACHE_READ_MULT_BY_MODEL),
             "UNSPLIT_CACHE_MULT": dict(pricing.UNSPLIT_CACHE_MULT),
             "MODEL_ALIASES": dict(pricing.MODEL_ALIASES),
+            "MANAGED_PRICING": dict(pricing.MANAGED_PRICING),
             "PROVIDER_PRICES": {k: dict(v)
                                 for k, v in pricing.PROVIDER_PRICES.items()},
         }
+        self._saved_managed = (dict(pricing.MANAGED_STATE),
+                               pricing._IGNORE_MANAGED[0],
+                               set(pricing._MANAGED_EXACT))
 
     def tearDown(self):
         pricing.PRICES.clear()
         pricing.PRICES.update(self._saved["PRICES"])
         for name in ("INTRO_PRICES", "FAST_PRICES", "CACHE_READ_MULT_BY_MODEL",
-                     "UNSPLIT_CACHE_MULT", "MODEL_ALIASES"):
+                     "UNSPLIT_CACHE_MULT", "MODEL_ALIASES", "MANAGED_PRICING"):
             table = getattr(pricing, name)
             table.clear()
             table.update(self._saved[name])
         pricing.PROVIDER_PRICES.clear()
         for provider, table in self._saved["PROVIDER_PRICES"].items():
             pricing.PROVIDER_PRICES[provider] = table
+        pricing.MANAGED_STATE.clear()
+        pricing.MANAGED_STATE.update(self._saved_managed[0])
+        pricing._IGNORE_MANAGED[0] = self._saved_managed[1]
+        pricing._MANAGED_EXACT.clear()
+        pricing._MANAGED_EXACT.update(self._saved_managed[2])
         pricing._rebuild_indexes()
 
 
@@ -342,9 +351,10 @@ class FivePointFiveRates(TableState):
         self.assertAlmostEqual(
             pricing.estimate_cost("claude-opus-5-5", cache_read=MTOK), 0.20)
 
-    def test_sonnet_and_haiku_read_at_the_usual_tenth(self):
+    def test_sonnet_reads_at_a_twentieth_and_haiku_at_a_tenth(self):
+        # $0.10/MTok, not $0.20: see CliCostAgreement.
         self.assertAlmostEqual(
-            pricing.estimate_cost("claude-sonnet-5-5", cache_read=MTOK), 0.20)
+            pricing.estimate_cost("claude-sonnet-5-5", cache_read=MTOK), 0.10)
         # A tenth of a million: a whole million would be a long prompt.
         self.assertAlmostEqual(
             pricing.estimate_cost("claude-haiku-5-5", cache_read=MTOK // 10),
@@ -458,6 +468,8 @@ class Retirement(TableState):
         cases = {
             "claude-opus-5": "active",
             "claude-fable-5-1[1m]": "active",
+            "claude-fable-5-2": "active",
+            "claude-sonnet-4-5-20250929": "retired",
             "claude-sonnet-4-6": "active",
             "claude-opus-4-1-20250805": "retired",
             "claude-opus-4-20250514": "retired",
@@ -603,6 +615,170 @@ class Overrides(TableState):
         pricing.PROVIDER_PRICES["anthropic"]["claude-opus-5-turbo"] = (1.0, 2.0)
         pricing._rebuild_indexes()
         self.assertEqual(pricing.lookup("claude-opus-5-turbo"), (1.0, 2.0))
+
+
+class FableFivePointTwo(TableState):
+    """The `fable` alias's model, unpriced until 2026-12."""
+
+    def test_list_rate(self):
+        self.assertEqual(pricing.lookup("claude-fable-5-2"), (8.0, 40.0))
+        self.assertEqual(pricing.lookup("claude-fable-5-2[1m]"), (8.0, 40.0))
+        self.assertEqual(pricing.lookup("claude-mythos-5-2"), (8.0, 40.0))
+
+    def test_cache_reads_at_a_fortieth(self):
+        self.assertEqual(pricing.resolve("claude-fable-5-2").cache_read_mult,
+                         0.025)
+
+    def test_fast_mode(self):
+        self.assertEqual(pricing.lookup("claude-fable-5-2", speed="fast"),
+                         (16.0, 80.0))
+
+    def test_not_confused_with_fable_5(self):
+        self.assertEqual(pricing.lookup("claude-fable-5"), (10.0, 50.0))
+
+
+class GatewaySpelling(TableState):
+    """`anthropic/claude-sonnet-5.5`, as an LLM gateway names the model."""
+
+    def test_resolves_to_the_first_party_model(self):
+        self.assertEqual(pricing.canonical_model("anthropic/claude-sonnet-5.5"),
+                         ("claude-sonnet-5-5", "anthropic"))
+        self.assertEqual(pricing.lookup("anthropic/claude-opus-5.5"),
+                         (4.0, 20.0))
+
+    def test_other_gateway_models_stay_unpriced(self):
+        self.assertIsNone(pricing.lookup("deepseek/deepseek-v4.1-flash"))
+
+
+class AnnouncedRetirement(TableState):
+    """A future retirement date is a deprecation, not a retirement yet."""
+
+    def test_active_until_the_day(self):
+        self.assertEqual(pricing.status("claude-opus-4-5-20251101",
+                                        today="2027-01-21"), "active")
+        self.assertEqual(pricing.status("claude-opus-4-5-20251101",
+                                        today="2027-01-22"), "retired")
+        self.assertEqual(pricing.retired_on("claude-opus-4-5"), "2027-01-22")
+
+
+class WebSearchFee(unittest.TestCase):
+    def test_ten_dollars_a_thousand(self):
+        self.assertAlmostEqual(pricing.web_search_cost(1000), 10.0)
+        self.assertEqual(pricing.web_search_cost(None), 0)
+
+
+class CliCostAgreement(TableState):
+    """These tables against Claude Code's own arithmetic.
+
+    Each case is one model's line from a real transcript's `cost-state`
+    record - the CLI's measured session total - with the token counts it was
+    computed from (CLI 2.1.33x, 2026-11). Billing those counts here must give
+    the CLI's figure. This is what caught Sonnet 5.5's cache reads at twice
+    their rate and web searches not being billed at all; when a rate card
+    changes, add a case rather than loosening the tolerance.
+    """
+
+    CASES = [
+        # model, input, output, cache read, 5m write, 1h write, searches, CLI $
+        ("claude-opus-5-5", 2196, 36596, 9906176, 0, 235184, 0,
+         4.603411200000003),
+        ("claude-sonnet-5-5", 64, 40601, 1761983, 285726, 0, 0,
+         1.2966513000000002),
+        # Every request short of 100K tokens: the totals are a session's sum,
+        # so the short-prompt card is stated rather than inferred from them.
+        ("claude-haiku-5-5", 12, 248, 116991, 0, 50879, 0, 0.01147091),
+        ("claude-haiku-5-5", 29822, 2186, 0, 0, 0, 2, 0.0240752),
+        ("claude-haiku-5-5", 649770, 45966, 0, 0, 0, 44, 0.5279600000000001),
+    ]
+
+    def test_matches_the_cli(self):
+        pricing._IGNORE_MANAGED[0] = True      # list price, whatever the host
+        for model, inp, out, cr, c5, c1, searches, want in self.CASES:
+            rate = pricing.resolve(model)
+            got = (pricing.cost_at(rate, inp, out, cr, c5, c1)
+                   + pricing.web_search_cost(searches))
+            self.assertAlmostEqual(got, want, places=7, msg=model)
+
+
+class ManagedModelPricing(TableState):
+    """Managed `modelPricing`: the rates the CLI itself bills at."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        pricing._IGNORE_MANAGED[0] = False
+
+    def write(self, name, payload):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        return path
+
+    def test_an_override_row_is_used_exactly(self):
+        path = self.write("managed-settings.json", {"modelPricing": {
+            "overrides": {"claude-sonnet-4-6": {
+                "input": 2.4, "output": 12, "cacheRead": 0.24,
+                "cacheWrite": 3}}}})
+        pricing.load_managed_pricing([path])
+        # A dated snapshot and a Bedrock spelling of the model are covered.
+        for model in ("claude-sonnet-4-6", "claude-sonnet-4-6-20260101"):
+            rate = pricing.resolve(model, speed="fast", inference_geo="us")
+            self.assertEqual((rate.inp, rate.out), (2.4, 12), model)
+        cost = pricing.estimate_cost("claude-sonnet-4-6", 1_000_000, 0,
+                                     1_000_000, 1_000_000, 1_000_000)
+        self.assertAlmostEqual(cost, 2.4 + 0.24 + 3 + 3)
+        self.assertTrue(pricing.managed_pricing_active())
+
+    def test_split_write_keys(self):
+        path = self.write("m.json", {"modelPricing": {"overrides": {
+            "claude-opus-5-5": {"input": 4, "output": 20, "cacheRead": 0.2,
+                                "cacheWrite5m": 5, "cacheWrite1h": 8}}}})
+        pricing.load_managed_pricing([path])
+        self.assertAlmostEqual(pricing.estimate_cost(
+            "claude-opus-5-5", 0, 0, 0, 1_000_000, 1_000_000), 13.0)
+
+    def test_multiplier_scales_models_without_a_row(self):
+        path = self.write("m.json", {"modelPricing": {"multiplier": 0.5}})
+        pricing.load_managed_pricing([path])
+        self.assertEqual(pricing.lookup("claude-opus-5-5"), (2.0, 10.0))
+        self.assertEqual(pricing.lookup("claude-opus-5-5", speed="fast"),
+                         (4.0, 20.0))
+
+    def test_a_partial_row_is_skipped(self):
+        path = self.write("m.json", {"modelPricing": {"overrides": {
+            "claude-opus-5-5": {"input": 1, "output": 2}}}})
+        pricing.load_managed_pricing([path])
+        self.assertEqual(pricing.lookup("claude-opus-5-5"), (4.0, 20.0))
+        self.assertFalse(pricing.managed_pricing_active())
+
+    def test_an_unknown_id_becomes_priced(self):
+        path = self.write("m.json", {"modelPricing": {"overrides": {
+            "acme/house-model": {"input": 1, "output": 2, "cacheRead": 0.1,
+                                 "cacheWrite": 1.25}}}})
+        pricing.load_managed_pricing([path])
+        self.assertEqual(pricing.lookup("acme/house-model"), (1, 2))
+
+    def test_drop_ins_win_over_the_base_file(self):
+        base = self.write("a.json", {"modelPricing": {"multiplier": 0.5}})
+        drop = self.write("b.json", {"modelPricing": {"multiplier": 0.8}})
+        pricing.load_managed_pricing([base, drop])
+        self.assertEqual(pricing.lookup("claude-opus-5-5"), (3.2, 16.0))
+
+    def test_local_file_can_opt_out(self):
+        path = self.write("m.json", {"modelPricing": {"multiplier": 0.5}})
+        pricing.load_managed_pricing([path])
+        pricing.load_overrides(self.write("local.json",
+                                          {"ignore_managed_pricing": True}))
+        self.assertEqual(pricing.lookup("claude-opus-5-5"), (4.0, 20.0))
+
+    def test_paths_cover_drop_ins(self):
+        d = os.path.join(self.tmp, "ClaudeCode")
+        os.makedirs(os.path.join(d, "managed-settings.d"))
+        open(os.path.join(d, "managed-settings.d", "10-rates.json"), "w").close()
+        paths = pricing.managed_settings_paths([d])
+        self.assertEqual([os.path.basename(p) for p in paths],
+                         ["managed-settings.json", "10-rates.json"])
 
 
 if __name__ == "__main__":

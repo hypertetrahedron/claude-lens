@@ -72,6 +72,31 @@ def is_subagent_qs(value):
     """SUBAGENT_QS_SQL's twin, for the same test in Python."""
     return bool(value) and (value == "subagent" or value.startswith("agent:"))
 
+
+# Requests a plugin made through the CLI's own model access (CLI 2.1.324):
+# neither the main conversation nor a subagent, and not one of the CLI's own
+# helpers either, so they get a group of their own in side_requests(). Kept
+# as a named tuple of spellings for the same reason MAIN_QUERY_SOURCES is.
+PLUGIN_QUERY_SOURCES = ("plugin_model_complete", "plugin_model_classify")
+
+
+def qs_group(qs):
+    """"main", "subagent", "plugin" or "side" for an api_requests.query_source.
+
+    "side" is everything else the CLI sends on its own account - titles, away
+    summaries, prompt suggestions, the web search and fetch helpers, compaction
+    - which runs against its own context and is part of a prompt's bill but
+    not of its conversation.
+    """
+    if qs is None or qs in MAIN_QUERY_SOURCES:
+        return "main"
+    if is_subagent_qs(qs):
+        return "subagent"
+    if qs in PLUGIN_QUERY_SOURCES:
+        return "plugin"
+    return "side"
+
+
 # ---------------------------------------------------------------------------
 # Schema versioning (stored in SQLite's PRAGMA user_version).
 #
@@ -153,8 +178,22 @@ def is_subagent_qs(value):
 #       session's project, so one session reached through two spellings of
 #       its cwd is no longer split across two projects. Migrations now run
 #       one locked transaction per step.
+#  11 - what CLIs up to 2.1.334 record that this schema had no place for.
+#       api_requests gains web_search_requests (server_tool_requests sums
+#       searches with fetches, and only searches carry a fee), requested_model,
+#       advisor_model, thinking_ms, iterations, shape_hash (the CLI's hash of
+#       the request's cacheable shape), parent_agent_id and the attribution
+#       columns skill / plugin / mcp_server / mcp_tool. sessions gains
+#       custom_title (/rename), ai_title, account_uuid, org_uuid,
+#       parent_session_id + derived_via (fork / compact lineage),
+#       session_kind and ccr_session_id. agents gains duration_ms, tool_uses
+#       and total_tokens; tool_calls gains request_id (the request that asked
+#       for the call). New tables cli_cost (the transcript's cost-state
+#       record: the CLI's own measured session total) and pr_links. Worktree
+#       sessions are folded into their repository's project in place, and
+#       ingest_state is cleared so a re-parse fills the new columns.
 # ---------------------------------------------------------------------------
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS prompts (
@@ -196,7 +235,18 @@ CREATE TABLE IF NOT EXISTS api_requests (
     inference_geo     TEXT,
     context_tokens    INTEGER,
     cost_basis        TEXT,
-    error             TEXT
+    error             TEXT,
+    web_search_requests INTEGER,
+    requested_model   TEXT,
+    advisor_model     TEXT,
+    thinking_ms       INTEGER,
+    iterations        INTEGER,
+    shape_hash        TEXT,
+    parent_agent_id   TEXT,
+    skill             TEXT,
+    plugin            TEXT,
+    mcp_server        TEXT,
+    mcp_tool          TEXT
 );
 CREATE TABLE IF NOT EXISTS tool_calls (
     tool_use_id TEXT PRIMARY KEY,
@@ -211,7 +261,8 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     result_bytes INTEGER,
     is_error     INTEGER,
     duration_ms  INTEGER,
-    error_type   TEXT
+    error_type   TEXT,
+    request_id   TEXT
 );
 CREATE TABLE IF NOT EXISTS edits (
     tool_use_id  TEXT PRIMARY KEY,
@@ -239,7 +290,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     permission_mode TEXT,
     transcript_path TEXT,
     first_ts        TEXT,
-    last_ts         TEXT
+    last_ts         TEXT,
+    custom_title    TEXT,
+    ai_title        TEXT,
+    account_uuid    TEXT,
+    org_uuid        TEXT,
+    parent_session_id TEXT,
+    derived_via     TEXT,
+    session_kind    TEXT,
+    ccr_session_id  TEXT
 );
 -- One row per subagent launch. `agent_id` is the CLI's agentId, which is also
 -- what api_requests.agent_name / tool_calls.agent_name carry for work done in
@@ -254,7 +313,10 @@ CREATE TABLE IF NOT EXISTS agents (
     resolved_model TEXT,
     description    TEXT,
     tool_use_id    TEXT,
-    source         TEXT
+    source         TEXT,
+    duration_ms    INTEGER,
+    tool_uses      INTEGER,
+    total_tokens   INTEGER
 );
 -- Things that happened to a session rather than to one request: how much
 -- context was in play, when it was compacted, and when the model, effort or
@@ -287,6 +349,35 @@ CREATE TABLE IF NOT EXISTS run_cost (
     cost_usd   REAL,
     runs       INTEGER,
     source     TEXT
+);
+-- The transcript's `cost-state` record: Claude Code's own running total for a
+-- session, at the rates it bills (list, or a managed modelPricing). It is a
+-- measurement of the session, not of any prompt, and it covers models this
+-- project cannot price (gateway models), so it is kept whole rather than
+-- spread over rows. model_usage is the record's per-model JSON as written.
+-- A later record replaces an earlier one only when it is at least as large:
+-- the total only grows within a session.
+CREATE TABLE IF NOT EXISTS cli_cost (
+    session_id    TEXT PRIMARY KEY,
+    cost_usd      REAL,
+    model_usage   TEXT,
+    api_ms        INTEGER,
+    tool_ms       INTEGER,
+    wall_ms       INTEGER,
+    lines_added   INTEGER,
+    lines_removed INTEGER,
+    has_unknown   INTEGER,
+    start_ms      INTEGER,
+    source        TEXT
+);
+-- Pull requests a session opened or worked on (the transcript's pr-link).
+CREATE TABLE IF NOT EXISTS pr_links (
+    session_id TEXT,
+    url        TEXT,
+    number     INTEGER,
+    repo       TEXT,
+    ts         TEXT,
+    PRIMARY KEY (session_id, url)
 );
 CREATE TABLE IF NOT EXISTS remote_state (
     host         TEXT PRIMARY KEY,
@@ -516,9 +607,72 @@ def _migrate_to_10(con):
     con.execute("DELETE FROM ingest_state")
 
 
+# Where Claude Code puts a worktree session: <repo>/.claude/worktrees/<name>.
+# The projects folder name encodes every non-alphanumeric as "-", so the
+# marker in a stored project name is this.
+WORKTREE_MARKER = "--claude-worktrees-"
+
+_V11_COLUMNS = {
+    "api_requests": (
+        ("web_search_requests", "INTEGER"), ("requested_model", "TEXT"),
+        ("advisor_model", "TEXT"), ("thinking_ms", "INTEGER"),
+        ("iterations", "INTEGER"), ("shape_hash", "TEXT"),
+        ("parent_agent_id", "TEXT"), ("skill", "TEXT"), ("plugin", "TEXT"),
+        ("mcp_server", "TEXT"), ("mcp_tool", "TEXT")),
+    "sessions": (
+        ("custom_title", "TEXT"), ("ai_title", "TEXT"),
+        ("account_uuid", "TEXT"), ("org_uuid", "TEXT"),
+        ("parent_session_id", "TEXT"), ("derived_via", "TEXT"),
+        ("session_kind", "TEXT"), ("ccr_session_id", "TEXT")),
+    "agents": (
+        ("duration_ms", "INTEGER"), ("tool_uses", "INTEGER"),
+        ("total_tokens", "INTEGER")),
+    "tool_calls": (("request_id", "TEXT"),),
+}
+
+
+def _migrate_to_11(con):
+    """New columns and tables for CLI 2.1.334, worktrees folded, re-parse.
+
+    cli_cost and pr_links already exist by now: _prepare() runs SCHEMA (all
+    CREATE ... IF NOT EXISTS) before any migration. The columns have to be
+    added by hand, because CREATE TABLE IF NOT EXISTS leaves an existing
+    table's columns alone.
+
+    The worktree repair is in place for the reason v10's project repair was:
+    prompts.project and sessions.project are first-writer-wins, so a re-parse
+    would leave every worktree session filed under its own project.
+    """
+    for table, cols in _V11_COLUMNS.items():
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    for table in ("prompts", "sessions"):
+        con.execute(
+            f"UPDATE {table} SET project = substr(project, 1, "
+            f"instr(project, ?) - 1) WHERE instr(project, ?) > 1",
+            (WORKTREE_MARKER, WORKTREE_MARKER))
+    con.execute("DELETE FROM ingest_state")
+
+
 MIGRATIONS = {2: _migrate_to_2, 3: _migrate_to_3, 4: _migrate_to_4,
               5: _migrate_to_5, 6: _migrate_to_6, 7: _migrate_to_7,
-              8: _migrate_to_8, 9: _migrate_to_9, 10: _migrate_to_10}
+              8: _migrate_to_8, 9: _migrate_to_9, 10: _migrate_to_10,
+              11: _migrate_to_11}
+
+
+def project_from_folder(name):
+    """The project a projects-folder name belongs to, worktrees folded in.
+
+    `C--src-app--claude-worktrees-fix-x` is a worktree of `C--src-app`, and
+    its usage is that repository's. A name with no worktree marker (or one
+    that is nothing but the marker) comes back unchanged.
+    """
+    if not name:
+        return name
+    at = name.find(WORKTREE_MARKER)
+    return name[:at] if at > 0 else name
 
 
 def connect(path=DB_PATH, cross_thread=False):
@@ -678,7 +832,11 @@ REQUEST_COLS = ("request_id", "prompt_id", "session_id", "ts", "model",
                 # v8
                 "effort", "speed", "thinking_tokens", "stop_reason",
                 "server_tool_requests", "service_tier", "inference_geo",
-                "context_tokens", "cost_basis", "error")
+                "context_tokens", "cost_basis", "error",
+                # v11
+                "web_search_requests", "requested_model", "advisor_model",
+                "thinking_ms", "iterations", "shape_hash", "parent_agent_id",
+                "skill", "plugin", "mcp_server", "mcp_tool")
 _REQ_PLACEHOLDERS = ",".join("?" * len(REQUEST_COLS))
 _REQ_NAMES = ",".join(REQUEST_COLS)
 _CTX_IDX = REQUEST_COLS.index("context_tokens")
@@ -707,10 +865,18 @@ _TOKEN_IDX = (REQUEST_COLS.index("input_tokens"),
 # no longer sends the type at all - query_source already carries it as
 # `agent:builtin:<type>` - and filling rather than replacing means that even if
 # it did, the id would survive it.
+#
+# The v11 columns are all here. Most only a transcript records. The four
+# attribution columns and parent_agent_id are sent by OTel too, but only when
+# OTEL_LOG_TOOL_DETAILS is on (and from CLI 2.1.273 / 2.1.310), so an event
+# without them is the ordinary case and must not erase a transcript's value.
 OTEL_FILLS_ONLY = frozenset({
     "cache_5m_tokens", "cache_1h_tokens", "thinking_tokens", "stop_reason",
     "server_tool_requests", "service_tier", "inference_geo",
-    "effort", "speed", "agent_name"})
+    "effort", "speed", "agent_name",
+    "web_search_requests", "requested_model", "advisor_model", "thinking_ms",
+    "iterations", "shape_hash", "parent_agent_id",
+    "skill", "plugin", "mcp_server", "mcp_tool"})
 
 
 def _otel_assignment(col):
@@ -818,7 +984,12 @@ TOOL_CALL_COLS = ("tool_use_id", "prompt_id", "session_id", "ts", "tool_name",
                   "agent_name", "source", "detail",
                   # v8
                   "input_bytes", "result_bytes", "is_error", "duration_ms",
-                  "error_type")
+                  "error_type",
+                  # v11: the API request whose response asked for this call.
+                  # OTel's tool_result carries it from CLI 2.1.310; in a
+                  # transcript it is the requestId of the entry holding the
+                  # tool_use block.
+                  "request_id")
 
 # The two sources know different halves of a tool call: the transcript has the
 # input and result bytes and the specific name, OTel has the duration and the
@@ -833,8 +1004,9 @@ TOOL_CALL_COLS = ("tool_use_id", "prompt_id", "session_id", "ts", "tool_name",
 # by agent_name, never ran for a live session at all.
 TOOL_CALL_SQL = """INSERT INTO tool_calls
            (tool_use_id, prompt_id, session_id, ts, tool_name, agent_name, source, detail,
-            input_bytes, result_bytes, is_error, duration_ms, error_type)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+            input_bytes, result_bytes, is_error, duration_ms, error_type,
+            request_id)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(tool_use_id) DO UPDATE SET
              prompt_id    = COALESCE(tool_calls.prompt_id, excluded.prompt_id),
              session_id   = COALESCE(tool_calls.session_id, excluded.session_id),
@@ -849,20 +1021,22 @@ TOOL_CALL_SQL = """INSERT INTO tool_calls
              result_bytes = COALESCE(tool_calls.result_bytes, excluded.result_bytes),
              is_error     = COALESCE(tool_calls.is_error, excluded.is_error),
              duration_ms  = COALESCE(tool_calls.duration_ms, excluded.duration_ms),
-             error_type   = COALESCE(tool_calls.error_type, excluded.error_type)"""
+             error_type   = COALESCE(tool_calls.error_type, excluded.error_type),
+             request_id   = COALESCE(tool_calls.request_id, excluded.request_id)"""
 
 
 def insert_tool_call(con, tool_use_id, prompt_id, session_id, ts, tool_name,
                      agent_name, source, detail=None, input_bytes=None,
                      result_bytes=None, is_error=None, duration_ms=None,
-                     error_type=None):
+                     error_type=None, request_id=None):
     # OTel tool_result events name MCP calls generically ('mcp_tool') and know
     # nothing of skill names; the transcript carries the specifics. On conflict,
     # let a specific name upgrade the generic one and fill missing fields.
     con.execute(
         TOOL_CALL_SQL,
         (tool_use_id, prompt_id, session_id, ts, tool_name, agent_name, source,
-         detail, input_bytes, result_bytes, is_error, duration_ms, error_type),
+         detail, input_bytes, result_bytes, is_error, duration_ms, error_type,
+         request_id),
     )
 
 
@@ -874,8 +1048,9 @@ def insert_tool_calls(con, rows):
 
 AGENT_SQL = """INSERT INTO agents
            (agent_id, session_id, prompt_id, ts, subagent_type,
-            requested_model, resolved_model, description, tool_use_id, source)
-           VALUES (?,?,?,?,?,?,?,?,?,?)
+            requested_model, resolved_model, description, tool_use_id, source,
+            duration_ms, tool_uses, total_tokens)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(agent_id) DO UPDATE SET
              session_id      = COALESCE(agents.session_id, excluded.session_id),
              prompt_id       = COALESCE(agents.prompt_id, excluded.prompt_id),
@@ -884,22 +1059,28 @@ AGENT_SQL = """INSERT INTO agents
              requested_model = COALESCE(agents.requested_model, excluded.requested_model),
              resolved_model  = COALESCE(agents.resolved_model, excluded.resolved_model),
              description     = COALESCE(agents.description, excluded.description),
-             tool_use_id     = COALESCE(agents.tool_use_id, excluded.tool_use_id)"""
+             tool_use_id     = COALESCE(agents.tool_use_id, excluded.tool_use_id),
+             duration_ms     = COALESCE(agents.duration_ms, excluded.duration_ms),
+             tool_uses       = COALESCE(agents.tool_uses, excluded.tool_uses),
+             total_tokens    = COALESCE(agents.total_tokens, excluded.total_tokens)"""
 
 AGENT_COLS = ("agent_id", "session_id", "prompt_id", "ts", "subagent_type",
               "requested_model", "resolved_model", "description",
-              "tool_use_id", "source")
+              "tool_use_id", "source", "duration_ms", "tool_uses",
+              "total_tokens")
 
 
 def upsert_agent(con, agent_id, session_id=None, prompt_id=None, ts=None,
                  subagent_type=None, requested_model=None, resolved_model=None,
-                 description=None, tool_use_id=None, source="jsonl"):
+                 description=None, tool_use_id=None, source="jsonl",
+                 duration_ms=None, tool_uses=None, total_tokens=None):
     """One subagent launch. The launch and its result are two transcript
     entries and the subagent's own file is a third, so every write fills gaps
     rather than replacing what an earlier one already established."""
     con.execute(AGENT_SQL, (agent_id, session_id, prompt_id, ts, subagent_type,
                             requested_model, resolved_model, description,
-                            tool_use_id, source))
+                            tool_use_id, source, duration_ms, tool_uses,
+                            total_tokens))
 
 
 def upsert_agents(con, rows):
@@ -967,6 +1148,59 @@ def set_run_cost(con, session_id, cost_usd, runs, source):
              cost_usd = excluded.cost_usd, runs = excluded.runs,
              source = excluded.source""",
         (session_id, cost_usd, runs, source))
+
+
+# v11 session descriptors, each with how a second write treats the first.
+# "last" = the newest value wins (a /rename, a regenerated title); "fill" =
+# the first value known is kept (who owns a session, where it came from).
+SESSION_V11 = (("custom_title", "last"), ("ai_title", "last"),
+               ("account_uuid", "fill"), ("org_uuid", "fill"),
+               ("parent_session_id", "fill"), ("derived_via", "fill"),
+               ("session_kind", "fill"), ("ccr_session_id", "fill"))
+
+
+def set_session_fields(con, session_id, **fields):
+    """Set v11 session descriptors (SESSION_V11). None leaves a column alone."""
+    rules = dict(SESSION_V11)
+    unknown = set(fields) - set(rules)
+    if unknown:
+        raise ValueError("not a v11 session column: %s" % sorted(unknown))
+    cols = [c for c, _ in SESSION_V11 if fields.get(c) is not None]
+    if not cols:
+        return
+    sets = ",".join(
+        f"{c}=excluded.{c}" if rules[c] == "last"
+        else f"{c}=COALESCE(sessions.{c},excluded.{c})" for c in cols)
+    con.execute(
+        f"INSERT INTO sessions (session_id, {','.join(cols)}) "
+        f"VALUES (?{',?' * len(cols)}) "
+        f"ON CONFLICT(session_id) DO UPDATE SET {sets}",
+        [session_id] + [fields[c] for c in cols])
+
+
+CLI_COST_COLS = ("session_id", "cost_usd", "model_usage", "api_ms", "tool_ms",
+                 "wall_ms", "lines_added", "lines_removed", "has_unknown",
+                 "start_ms", "source")
+CLI_COST_SQL = (
+    f"INSERT INTO cli_cost ({','.join(CLI_COST_COLS)}) "
+    f"VALUES ({','.join('?' * len(CLI_COST_COLS))}) "
+    "ON CONFLICT(session_id) DO UPDATE SET "
+    + ",".join(f"{c}=excluded.{c}" for c in CLI_COST_COLS[1:])
+    + " WHERE excluded.cost_usd >= cli_cost.cost_usd")
+
+
+def upsert_cli_cost(con, rows):
+    """cost-state records, as CLI_COST_COLS tuples. Raise, never lower."""
+    con.executemany(CLI_COST_SQL, (_pad(r, len(CLI_COST_COLS)) for r in rows))
+
+
+PR_LINK_SQL = """INSERT OR IGNORE INTO pr_links (session_id, url, number, repo, ts)
+                 VALUES (?,?,?,?,?)"""
+
+
+def insert_pr_links(con, rows):
+    """(session_id, url, number, repo, ts) tuples; a repeat is a no-op."""
+    con.executemany(PR_LINK_SQL, (_pad(r, 5) for r in rows))
 
 
 def upsert_session(con, session_id, project=None, cwd=None, source_label=None,

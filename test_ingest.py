@@ -47,7 +47,10 @@ def human(prompt_id, text, ts, blocks=None):
 
 def assistant(request_id, ts, model="claude-opus-5", output=100, blocks=(),
               effort="high", speed="standard", thinking=7, stop="end_turn",
-              usage_extra=None, agent=None):
+              usage_extra=None, agent=None, extra=None):
+    # Shaped like a 2.1.334 entry: usage.iterations is one element per
+    # sampling iteration, and requestedModel / advisorModel /
+    # thinkingDurationMs ride on the entry, not in the message.
     usage = {"input_tokens": 12, "cache_creation_input_tokens": 300,
              "cache_read_input_tokens": 4000, "output_tokens": output,
              "cache_creation": {"ephemeral_5m_input_tokens": 300,
@@ -56,18 +59,42 @@ def assistant(request_id, ts, model="claude-opus-5", output=100, blocks=(),
              "server_tool_use": {"web_search_requests": 2,
                                  "web_fetch_requests": 1},
              "service_tier": "standard", "inference_geo": "not_available",
-             "speed": speed}
+             "iterations": [{"input_tokens": 12, "output_tokens": output,
+                             "type": "message"}],
+             "speed": speed, "fallback_credit": None}
     if usage_extra:
         usage.update(usage_extra)
     e = entry(type="assistant", requestId=request_id, timestamp=ts,
-              effort=effort,
+              effort=effort, requestedModel=model,
+              advisorModel="claude-opus-5", thinkingDurationMs=1500,
               message={"role": "assistant", "model": model,
                        "stop_reason": stop, "content": list(blocks),
                        "usage": usage})
     if agent:
         e["agentId"] = agent
         e["isSidechain"] = True
+    if extra:
+        e.update(extra)
     return e
+
+
+def api_request(ref, ts, shape, query_source="repl_main_thread", **kw):
+    """The `api-request` record an assistant entry's requestRef points at.
+
+    The real record also carries the request's params, cache-control layout
+    and content digest; only the envelope the ingester reads is modelled.
+    """
+    e = {"type": "api-request", "sessionId": SESSION, "id": ref,
+         "timestamp": ts, "version": "2.1.334", "querySource": query_source,
+         "shapeHash": shape, "params": {"max_tokens": 32000}}
+    e.update(kw)
+    return e
+
+
+ATTRIBUTION = {"attributionSkill": "acme:review",
+               "attributionPlugin": "acme",
+               "attributionMcpServer": "docs-server",
+               "attributionMcpTool": "search"}
 
 
 def tool_use(tool_id, name, inp):
@@ -197,7 +224,59 @@ class StreamedDuplicates(TranscriptCase):
         self.assertEqual(row[7], 12 + 4000 + 300)
 
 
-class OtelThenTranscriptFillsHoles(TranscriptCase):
+class NestedAgentFixture:
+    """Subagent cc33, launched by subagent pa11 (not by the main thread).
+
+    cc33's file carries every per-request field a 2.1.334 transcript writes,
+    including the api-request record its requestRef points at; pa11's file
+    holds the Agent call and the launch result naming cc33, which is the only
+    place a parent agent can be read from.
+    """
+
+    AGENT = "cc33"
+    # The agent that launched cc33: a subagent of its own, which is the only
+    # case a request has a parent agent to name (the main thread is not one).
+    PARENT = "pa11"
+
+    def subagent_entries(self, request_id):
+        ref = "ref-" + request_id
+        return [
+            entry(type="user", promptId="p1", agentId=self.AGENT,
+                 isSidechain=True, timestamp="2026-09-01T10:05:00.000Z",
+                 message={"role": "user", "content": "go"}),
+            api_request(ref, "2026-09-01T10:05:00.500Z", "shape-1",
+                        query_source="agent:builtin:general-purpose",
+                        agentId=self.AGENT),
+            assistant(request_id, "2026-09-01T10:05:01.000Z", agent=self.AGENT,
+                      output=200, speed="fast", effort="low", thinking=42,
+                      stop="tool_use",
+                      extra=dict(ATTRIBUTION, requestRef=ref)),
+        ]
+
+    def write_parent(self):
+        """pa11's own transcript: it calls Agent, and the result names cc33."""
+        launch = "toolu_launch_cc33"
+        self.write_subagent(self.PARENT, [
+            entry(type="user", promptId="p1", agentId=self.PARENT,
+                  isSidechain=True, timestamp="2026-09-01T10:04:00.000Z",
+                  message={"role": "user", "content": "split the work"}),
+            assistant("req_P", "2026-09-01T10:04:01.000Z", agent=self.PARENT,
+                      blocks=[tool_use(launch, "Agent",
+                                       {"subagent_type": "general-purpose",
+                                        "description": "half of it",
+                                        "prompt": "do half"})]),
+            dict(tool_result(launch, "2026-09-01T10:06:00.000Z", "done",
+                             tool_use_result={
+                                 "status": "completed", "agentId": self.AGENT,
+                                 "agentType": "general-purpose",
+                                 "resolvedModel": "claude-sonnet-5",
+                                 "totalDurationMs": 60000, "totalTokens": 9000,
+                                 "totalToolUseCount": 4}),
+                 agentId=self.PARENT, isSidechain=True),
+        ])
+
+
+class OtelThenTranscriptFillsHoles(NestedAgentFixture, TranscriptCase):
     """The live ordering: OTel writes first, the transcript arrives later.
 
     test_otel_rows_are_never_touched (above) only checks half of the bargain
@@ -209,18 +288,6 @@ class OtelThenTranscriptFillsHoles(TranscriptCase):
     happens and the transcript is read later - that is the only order
     effort/speed/thinking_tokens/agent_name (etc.) are ever recoverable in.
     """
-
-    AGENT = "cc33"
-
-    def subagent_entries(self, request_id):
-        return [
-            entry(type="user", promptId="p1", agentId=self.AGENT,
-                 isSidechain=True, timestamp="2026-09-01T10:05:00.000Z",
-                 message={"role": "user", "content": "go"}),
-            assistant(request_id, "2026-09-01T10:05:01.000Z", agent=self.AGENT,
-                      output=200, speed="fast", effort="low", thinking=42,
-                      stop="tool_use"),
-        ]
 
     def test_every_otel_hole_is_filled_with_the_transcripts_own_value(self):
         # req_A: OTel got here first, so every OTEL_FILLS_ONLY column starts
@@ -244,6 +311,7 @@ class OtelThenTranscriptFillsHoles(TranscriptCase):
         self.write_subagent(self.AGENT,
                             self.subagent_entries("req_A")
                             + self.subagent_entries("req_B"))
+        self.write_parent()
         self.ingest()
 
         sql = "SELECT %s FROM api_requests WHERE request_id=?" % ",".join(cols)
@@ -591,6 +659,26 @@ class ToolCallSizes(TranscriptCase):
                                   "WHERE tool_use_id='toolu_ok'"), 5000)
         self.assertEqual(self.one("SELECT result_bytes FROM tool_calls "
                                   "WHERE tool_use_id='toolu_bash'"), 200)
+
+    def test_request_id_is_the_entry_that_asked(self):
+        self.build()
+        self.assertEqual(self.rows("SELECT DISTINCT request_id FROM "
+                                   "tool_calls"), [("req_A",)])
+
+    def test_request_id_fills_an_otel_row_and_never_replaces(self):
+        """OTel's tool_result carries it only from 2.1.310: an older live
+        row is a hole the transcript fills, a newer one is left alone."""
+        db.insert_tool_calls(self.con, [
+            ("toolu_ok", None, SESSION, None, "Read", None, "otel"),
+            ("toolu_bad", None, SESSION, None, "Bash", None, "otel", None,
+             None, None, None, None, None, "req_from_otel")])
+        self.con.commit()
+        self.build()
+        self.assertEqual(
+            self.rows("SELECT tool_use_id, request_id FROM tool_calls "
+                      "WHERE tool_use_id IN ('toolu_ok', 'toolu_bad') "
+                      "ORDER BY tool_use_id"),
+            [("toolu_bad", "req_from_otel"), ("toolu_ok", "req_A")])
 
     def test_input_bytes_and_detail(self):
         self.build()
@@ -1966,6 +2054,572 @@ class MigrationToV10(TranscriptCase):
         self.migrate()
         ji.ingest_tree(self.con, self.projects)
         self.assertEqual(self.one("SELECT agent_name FROM tool_calls"), "ab12")
+
+
+# ---------------------------------------------------------------------------
+# What CLIs up to 2.1.334 record (schema v11). Every record below is copied
+# from the shape of a real one, with ids, names and text replaced.
+# ---------------------------------------------------------------------------
+
+def write_lines(path, entries):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for e in entries:
+            f.write((e if isinstance(e, str) else json.dumps(e)) + "\n")
+    return path
+
+
+def plugin_prompt(prompt_id, text, ts, as_user=True):
+    """A turn typed into a plugin's own window. Real ones carry
+    promptSource "system" and are not isMeta."""
+    origin = {"kind": "plugin", "name": "acme-chat"}
+    if as_user:
+        origin["asUser"] = True
+    return entry(type="user", promptId=prompt_id, uuid=prompt_id,
+                 timestamp=ts, origin=origin, promptSource="system",
+                 message={"role": "user", "content": text})
+
+
+class PluginTypedPrompts(TranscriptCase):
+
+    def test_as_user_is_a_human_prompt_and_takes_its_usage(self):
+        self.write([
+            human("p1", "first", "2026-09-01T10:00:00.000Z"),
+            assistant("req_1", "2026-09-01T10:00:01.000Z"),
+            plugin_prompt("pp1", "second, typed in the plugin",
+                          "2026-09-01T10:01:00.000Z"),
+            assistant("req_2", "2026-09-01T10:01:01.000Z"),
+        ])
+        self.ingest()
+        self.assertEqual(
+            self.rows("SELECT prompt_id, kind, injected, canonical_id "
+                      "FROM prompts ORDER BY prompt_id"),
+            [("p1", "human", 0, None), ("pp1", "human", 0, None)])
+        self.assertEqual(self.one(
+            "SELECT prompt_id FROM api_requests WHERE request_id='req_2'"),
+            "pp1")
+
+    def test_without_as_user_it_stays_injected(self):
+        self.write([
+            human("p1", "first", "2026-09-01T10:00:00.000Z"),
+            plugin_prompt("pp1", "the plugin speaking for itself",
+                          "2026-09-01T10:01:00.000Z", as_user=False),
+            assistant("req_2", "2026-09-01T10:01:01.000Z"),
+        ])
+        self.ingest()
+        self.assertEqual(self.rows(
+            "SELECT kind, injected, canonical_id FROM prompts "
+            "WHERE prompt_id='pp1'"), [("other", 1, "p1")])
+        self.assertEqual(self.one("SELECT prompt_id FROM api_requests"), "p1")
+
+    def test_a_plugin_only_file_is_modern(self):
+        """93 real files carry plugin markers and no human one. Read as
+        legacy, an origin-less plain-text turn became a prompt by shape."""
+        path = self.write([
+            plugin_prompt("pp1", "go", "2026-09-01T10:00:00.000Z"),
+            entry(type="user", promptId="pp1", timestamp="2026-09-01T10:00:05Z",
+                  message={"role": "user", "content": "Summary of earlier"}),
+            assistant("req_1", "2026-09-01T10:00:06.000Z"),
+        ])
+        self.assertFalse(ji.scan_header(path, SESSION)[1])
+        self.ingest()
+        self.assertEqual(self.rows("SELECT prompt_id FROM prompts"), [("pp1",)])
+
+    def test_a_reparse_corrects_a_row_stored_as_injected(self):
+        """What the previous ingester wrote for these turns. The prompts
+        upsert never lowers `injected` and keeps the first canonical_id, so
+        only the promotion undoes it - for the plugin prompt, and for the
+        harness turn after it, which had been folded past it into p1."""
+        for pid, kind in (("pp1", "other"), ("tn0", "task-notification"),
+                          ("tn1", "task-notification")):
+            db.upsert_prompt(self.con, pid, session_id=SESSION, text="x",
+                             source="jsonl", injected=1, canonical_id="p1",
+                             kind=kind)
+        self.con.commit()
+        self.write([
+            human("p1", "first", "2026-09-01T10:00:00.000Z"),
+            notification("tn0", "2026-09-01T10:00:30.000Z"),
+            plugin_prompt("pp1", "x", "2026-09-01T10:01:00.000Z"),
+            notification("tn1", "2026-09-01T10:02:00.000Z"),
+            assistant("req_2", "2026-09-01T10:02:01.000Z"),
+        ])
+        self.ingest()
+        self.assertEqual(
+            self.rows("SELECT prompt_id, kind, injected, canonical_id "
+                      "FROM prompts ORDER BY prompt_id"),
+            [("p1", "human", 0, None), ("pp1", "human", 0, None),
+             ("tn0", "task-notification", 1, "p1"),
+             ("tn1", "task-notification", 1, "pp1")])
+
+
+class ProjectNames(TranscriptCase):
+    """Where a session is filed: the folder, unless only the cwd can say."""
+
+    def write_in(self, folder, entries, session=SESSION):
+        return write_lines(os.path.join(self.projects, folder,
+                                        session + ".jsonl"), entries)
+
+    def test_the_folder_rule_is_the_clis(self):
+        self.assertEqual(ji.encode_cwd("C:\\Users\\me\\src\\my_app"),
+                         "C--Users-me-src-my-app")
+        self.assertEqual(ji.encode_cwd("/home/me/.config/app"),
+                         "-home-me--config-app")
+        self.assertEqual(ji.encode_cwd("\\\\NAS-1\\share\\src\\app"),
+                         "--NAS-1-share-src-app")
+
+    def test_a_folder_that_agrees_with_the_cwd_is_kept(self):
+        cases = [
+            # exact
+            ("-home-me-src-app", "/home/me/src/app", "-home-me-src-app"),
+            # the drive letter typed in lower case
+            ("y--src-app", "Y:\\src\\app", "y--src-app"),
+            # launched through the UNC path, cwd recorded on the mapped drive
+            ("--NAS-1-share-src-app", "Y:\\src\\app", "--NAS-1-share-src-app"),
+            # a cd into a subdirectory before the first entry
+            ("C--src-app", "C:\\src\\app\\web", "C--src-app"),
+            # no cwd at all
+            ("C--src-app", None, "C--src-app"),
+        ]
+        for folder, cwd, want in cases:
+            self.assertEqual(ji.project_for(folder, cwd), want, folder)
+
+    def test_worktrees_fold_into_their_repository(self):
+        repo = "C--src-app"
+        self.assertEqual(ji.project_for(
+            repo + "--claude-worktrees-fix-x",
+            "C:\\src\\app\\.claude\\worktrees\\fix-x"), repo)
+        # The real layout: the session started in the repo and moved into
+        # the worktree, so the first cwd is the repo's.
+        self.assertEqual(ji.project_for(
+            repo + "--claude-worktrees-fix-x", "C:\\src\\app"), repo)
+
+    def test_a_truncated_folder_takes_the_cwds_full_name(self):
+        cwd = "/srv/" + "/".join(["deep-directory-name"] * 14)
+        full = ji.encode_cwd(cwd)
+        self.assertGreater(len(full), ji.FOLDER_NAME_MAX)
+        folder = full[:ji.FOLDER_NAME_MAX] + "-1k3x9z"
+        self.assertEqual(ji.project_for(folder, cwd), full)
+
+    def test_a_pinned_folder_name_takes_the_cwd(self):
+        """CLAUDE_CODE_PROJECT_DIR_NAME names the folder freely."""
+        self.assertEqual(ji.project_for("my-pinned-name", "/work/src/app"),
+                         "-work-src-app")
+
+    def test_a_worktree_session_is_filed_under_the_repo(self):
+        e = entry(cwd="/home/someone/repo/.claude/worktrees/fix-x")
+        self.write_in(PROJECT + "--claude-worktrees-fix-x", [
+            dict(human("p1", "go", "2026-09-01T10:00:00.000Z"),
+                 cwd=e["cwd"]),
+            dict(assistant("req_1", "2026-09-01T10:00:01.000Z"), cwd=e["cwd"]),
+        ])
+        self.ingest()
+        self.assertEqual(self.one("SELECT project FROM sessions"), PROJECT)
+        self.assertEqual(self.one("SELECT project FROM prompts"), PROJECT)
+
+
+def cost_state(total, usage=None, unknown=False):
+    """A `cost-state` record, as Claude Code writes it at process exit."""
+    usage = usage or {"claude-opus-5": {
+        "inputTokens": 106, "outputTokens": 3090, "thinkingTokens": 1101,
+        "cacheReadInputTokens": 233517, "cacheCreationInputTokens": 18421,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 18421,
+        "webSearchRequests": 0, "costUSD": total}}
+    return {"type": "cost-state", "sessionId": SESSION, "totalCostUSD": total,
+            "totalAPIDuration": 47189, "totalAPIDurationWithoutRetries": 47162,
+            "totalToolDuration": 1126, "totalLinesAdded": 12,
+            "totalLinesRemoved": 3, "totalDuration": 4149630,
+            "startTime": 1790000000000, "modelUsage": usage,
+            "hasUnknownModelCost": unknown}
+
+
+class SessionRecords(TranscriptCase):
+    """cost-state, titles, owner, PR links, lineage and session kind."""
+
+    def base(self):
+        return [human("p1", "go", "2026-09-01T10:00:00.000Z"),
+                assistant("req_1", "2026-09-01T10:00:01.000Z")]
+
+    def test_cost_state_is_stored_whole(self):
+        gateway = {"vendor/model-x": {
+            "inputTokens": 100, "outputTokens": 10, "thinkingTokens": 0,
+            "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0,
+            "webSearchRequests": 0, "costUSD": 0.25}}
+        self.write(self.base() + [cost_state(1.5), cost_state(1.5),
+                                  cost_state(2.25, gateway, unknown=True)])
+        self.ingest()
+        row = self.rows("SELECT session_id, cost_usd, api_ms, tool_ms, "
+                        "wall_ms, lines_added, lines_removed, has_unknown, "
+                        "start_ms, source, model_usage FROM cli_cost")
+        self.assertEqual(len(row), 1)
+        self.assertEqual(row[0][:10], (SESSION, 2.25, 47189, 1126, 4149630,
+                                       12, 3, 1, 1790000000000, "cost-state"))
+        self.assertEqual(json.loads(row[0][10]), gateway)
+
+    def test_cost_state_is_never_lowered(self):
+        self.write(self.base() + [cost_state(5.0)])
+        self.ingest()
+        self.write(self.base() + [cost_state(4.0)])
+        self.ingest()
+        self.assertEqual(self.one("SELECT cost_usd FROM cli_cost"), 5.0)
+
+    def test_titles_the_latest_of_each_wins(self):
+        self.write([
+            {"type": "ai-title", "aiTitle": "Draft title", "sessionId": SESSION},
+            {"type": "custom-title", "customTitle": "first name",
+             "sessionId": SESSION},
+        ] + self.base() + [
+            {"type": "custom-title", "customTitle": "renamed",
+             "sessionId": SESSION},
+            {"type": "ai-title", "aiTitle": "Better title",
+             "sessionId": SESSION},
+        ])
+        self.ingest()
+        self.assertEqual(self.rows("SELECT custom_title, ai_title "
+                                   "FROM sessions"),
+                         [("renamed", "Better title")])
+
+    def test_owner_pr_links_and_session_kind(self):
+        owner = {"type": "session-owner", "sessionId": SESSION,
+                 "accountUuid": "acct-0001", "organizationUuid": "org-0001"}
+        pr = {"type": "pr-link", "sessionId": SESSION, "prNumber": 42,
+              "prUrl": "https://example.com/acme/app/pull/42",
+              "prRepository": "acme/app",
+              "timestamp": "2026-09-01T10:05:00.000Z"}
+        first = dict(human("p1", "go", "2026-09-01T10:00:00.000Z"),
+                     sessionKind="bg")
+        self.write([owner, first,
+                    dict(assistant("req_1", "2026-09-01T10:00:01.000Z"),
+                         sessionKind="bg"),
+                    pr, dict(pr, timestamp="2026-09-01T11:00:00.000Z"), owner])
+        self.ingest()
+        self.ingest()
+        self.assertEqual(
+            self.rows("SELECT account_uuid, org_uuid, session_kind "
+                      "FROM sessions"), [("acct-0001", "org-0001", "bg")])
+        self.assertEqual(
+            self.rows("SELECT session_id, url, number, repo FROM pr_links"),
+            [(SESSION, pr["prUrl"], 42, "acme/app")])
+
+    def test_lineage_names_the_latest_other_session(self):
+        parent = "99999999-0000-0000-0000-000000000001"
+        older = "99999999-0000-0000-0000-000000000002"
+        self.write([{"type": "derived-from", "v": 1, "sessionId": SESSION,
+                     "sessions": [
+                         {"type": "claude_code_session", "id": older,
+                          "via": "clear"},
+                         {"type": "claude_code_session", "id": parent,
+                          "via": "fork"},
+                         {"type": "claude_code_session", "id": SESSION,
+                          "via": "compact"}]}] + self.base())
+        self.ingest()
+        self.assertEqual(self.rows("SELECT parent_session_id, derived_via "
+                                   "FROM sessions"), [(parent, "fork")])
+
+    def test_a_resume_of_itself_is_not_a_parent(self):
+        self.write([{"type": "derived-from", "v": 1, "sessionId": SESSION,
+                     "sessions": [{"type": "claude_code_session",
+                                   "id": SESSION, "via": "resume"}]}]
+                   + self.base())
+        self.ingest()
+        self.assertEqual(self.rows("SELECT parent_session_id, derived_via "
+                                   "FROM sessions"), [(None, None)])
+
+    def test_every_consumed_record_passes_the_prefilter(self):
+        for line in (cost_state(1.0),
+                     {"type": "custom-title", "customTitle": "t",
+                      "sessionId": SESSION},
+                     {"type": "ai-title", "aiTitle": "t", "sessionId": SESSION},
+                     {"type": "session-owner", "accountUuid": "a",
+                      "organizationUuid": "o", "sessionId": SESSION},
+                     {"type": "pr-link", "prUrl": "u", "sessionId": SESSION},
+                     {"type": "derived-from", "sessions": [],
+                      "sessionId": SESSION},
+                     api_request("r", "2026-09-01T10:00:00.000Z", "h"),
+                     entry(type="system", subtype="turn_duration",
+                           durationMs=5),
+                     entry(type="system", subtype="stop_hook_summary",
+                           hookCount=1),
+                     entry(type="user", wakeupSource="schedule_wakeup",
+                           promptId="x", isMeta=True)):
+            self.assertTrue(ji.relevant(json.dumps(line, separators=(",", ":"))),
+                            line["type"])
+
+    def test_request_content_records_are_never_decoded(self):
+        blob = json.dumps({"type": "api-request-blob", "sessionId": SESSION,
+                           "hash": "h", "message": {"content": [
+                               {"type": "tool_use", "id": "t", "name": "x"}]}},
+                          separators=(",", ":"))
+        self.assertFalse(ji.relevant(blob))
+        shape = json.dumps({"type": "api-request-shape", "shapeHash": "h",
+                            "shape": {"origin": 1, "requestId": 2}},
+                           separators=(",", ":"))
+        self.assertFalse(ji.relevant(shape))
+
+
+class RequestDetail(TranscriptCase):
+    """The v11 per-request columns, as one transcript writes them."""
+
+    def ingest_one(self, *entries):
+        self.write([human("p1", "go", "2026-09-01T10:00:00.000Z")]
+                   + list(entries))
+        self.ingest()
+
+    def col(self, name, request_id="req_1"):
+        return self.one("SELECT %s FROM api_requests WHERE request_id=?"
+                        % name, request_id)
+
+    def test_detail_columns(self):
+        self.ingest_one(assistant("req_1", "2026-09-01T10:00:01.000Z",
+                                  extra=ATTRIBUTION))
+        got = self.rows(
+            "SELECT web_search_requests, server_tool_requests, "
+            "requested_model, advisor_model, thinking_ms, iterations, "
+            "skill, plugin, mcp_server, mcp_tool FROM api_requests")[0]
+        self.assertEqual(got, (2, 3, "claude-opus-5", "claude-opus-5", 1500, 1,
+                               "acme:review", "acme", "docs-server", "search"))
+
+    def test_requested_model_is_spelled_like_model(self):
+        self.ingest_one(
+            assistant("req_1", "2026-09-01T10:00:01.000Z", extra={
+                "requestedModel": "us.anthropic.claude-opus-5-v1:0"}),
+            assistant("req_2", "2026-09-01T10:00:02.000Z", extra={
+                "requestedModel": "claude-opus-5[1m]"}),
+            assistant("req_3", "2026-09-01T10:00:03.000Z", extra={
+                "requestedModel": "vendor/model-x"}))
+        self.assertEqual(self.col("requested_model"), "claude-opus-5")
+        self.assertEqual(self.col("requested_model", "req_2"),
+                         "claude-opus-5[1m]")
+        self.assertEqual(self.col("requested_model", "req_3"), "vendor/model-x")
+
+    def test_iterations_empty_is_zero_and_absent_is_unknown(self):
+        self.ingest_one(
+            assistant("req_1", "2026-09-01T10:00:01.000Z",
+                      usage_extra={"iterations": []}),
+            assistant("req_2", "2026-09-01T10:00:02.000Z",
+                      usage_extra={"iterations": None}))
+        self.assertEqual(self.col("iterations"), 0)
+        self.assertIsNone(self.col("iterations", "req_2"))
+
+    def test_shape_hash_joins_through_request_ref(self):
+        self.ingest_one(
+            api_request("ref-1", "2026-09-01T10:00:00.500Z", "hash-a"),
+            assistant("req_1", "2026-09-01T10:00:01.000Z",
+                      extra={"requestRef": "ref-1"}),
+            # A record that arrives after its entry still joins.
+            assistant("req_2", "2026-09-01T10:00:03.000Z",
+                      extra={"requestRef": "ref-2"}),
+            api_request("ref-2", "2026-09-01T10:00:02.500Z", "hash-b"),
+            # No requestRef, no hash: nothing is guessed.
+            assistant("req_3", "2026-09-01T10:00:04.000Z"))
+        self.assertEqual(self.rows(
+            "SELECT request_id, shape_hash FROM api_requests "
+            "ORDER BY request_id"),
+            [("req_1", "hash-a"), ("req_2", "hash-b"), ("req_3", None)])
+
+
+def system(subtype, ts, **kw):
+    return entry(type="system", subtype=subtype, timestamp=ts,
+                 uuid="sys-" + ts, isMeta=False, level="suggestion", **kw)
+
+
+class TurnAndHookEvents(TranscriptCase):
+
+    def test_turn_duration_and_stop_hooks(self):
+        self.write([
+            human("p1", "go", "2026-09-01T10:00:00.000Z"),
+            assistant("req_1", "2026-09-01T10:00:01.000Z"),
+            system("stop_hook_summary", "2026-09-01T10:00:02.000Z",
+                   hookCount=2, hookInfos=[{"command": "a.sh"},
+                                           {"command": "b.sh",
+                                            "durationMs": 40}],
+                   hookErrors=[], preventedContinuation=False,
+                   stopReason="", hasOutput=False),
+            system("turn_duration", "2026-09-01T10:00:03.000Z",
+                   durationMs=3200, messageCount=4),
+            human("p2", "again", "2026-09-01T10:01:00.000Z"),
+            system("stop_hook_summary", "2026-09-01T10:01:02.000Z",
+                   hookCount=1, hookInfos=[{"command": "a.sh"}],
+                   hookErrors=["a.sh exited 1:  boom\nmore"]),
+            system("turn_duration", "2026-09-01T10:01:03.000Z",
+                   durationMs=999, messageCount=2, isSidechain=True),
+        ])
+        self.ingest()
+        self.assertEqual(
+            self.rows("SELECT prompt_id, kind, detail, value FROM "
+                      "session_events WHERE kind IN ('turn', 'stop_hooks') "
+                      "ORDER BY ts"),
+            [("p1", "stop_hooks", None, 2), ("p1", "turn", None, 3200),
+             ("p2", "stop_hooks", "1 error: a.sh exited 1: boom more", 1)])
+
+
+class ScheduledTurns(TranscriptCase):
+    """A timer-fired turn: isMeta, no origin, promptSource "system", and
+    the task's prompt as its text. The system record precedes it."""
+
+    def fire(self, prompt_id, ts, wakeup="schedule_wakeup", task="35005533"):
+        e = entry(type="user", promptId=prompt_id, uuid=prompt_id,
+                  timestamp=ts, isMeta=True, promptSource="system",
+                  wakeupSource=wakeup,
+                  message={"role": "user", "content": "Reply FIRED"})
+        if task:
+            e["scheduledTaskId"] = task
+        return e
+
+    def test_a_scheduled_fire_is_a_scheduled_turn(self):
+        self.write([
+            human("p1", "set a timer", "2026-09-01T10:00:00.000Z"),
+            system("scheduled_task_fire", "2026-09-01T10:30:00.000Z",
+                   content="Running scheduled task", taskId="35005533",
+                   cron="30 10 1 9 *", prompt="Reply FIRED"),
+            self.fire("sf1", "2026-09-01T10:30:00.100Z"),
+            assistant("req_1", "2026-09-01T10:30:01.000Z"),
+        ])
+        self.ingest()
+        self.assertEqual(self.rows(
+            "SELECT kind, injected, canonical_id FROM prompts "
+            "WHERE prompt_id='sf1'"), [("scheduled", 1, "p1")])
+        self.assertEqual(self.one(
+            "SELECT COUNT(*) FROM session_events WHERE kind='scheduled'"), 1)
+
+    def test_a_loop_wakeup_is_a_loop_turn(self):
+        self.write([
+            human("p1", "keep at it", "2026-09-01T10:00:00.000Z"),
+            self.fire("lw1", "2026-09-01T10:10:00.000Z", wakeup="loop_wakeup",
+                      task=None),
+        ])
+        self.ingest()
+        self.assertEqual(self.one(
+            "SELECT kind FROM prompts WHERE prompt_id='lw1'"), "loop")
+
+
+FORK = "77777777-0000-0000-0000-000000000007"
+
+
+class ForkedSessions(TranscriptCase):
+    """A fork repeats some of its parent's turns under its own sessionId.
+    The copied assistant entries carry requestSessionId naming the parent;
+    the request must end up the parent's whichever file is read last."""
+
+    def parent(self):
+        return [
+            human("p1", "start", "2026-09-01T10:00:00.000Z"),
+            assistant("req_1", "2026-09-01T10:00:01.000Z", output=500,
+                      blocks=[tool_use("toolu_1", "Write",
+                                       {"file_path": "/a.txt"})]),
+            tool_result("toolu_1", "2026-09-01T10:00:02.000Z", "ok",
+                        tool_use_result={"type": "create",
+                                         "filePath": "/a.txt",
+                                         "content": "one\ntwo\n"}),
+        ]
+
+    def fork(self):
+        copy = [dict(e, sessionId=FORK) for e in self.parent()[1:]]
+        copy[0]["requestSessionId"] = SESSION
+        return ([{"type": "derived-from", "v": 1, "sessionId": FORK,
+                  "sessions": [{"type": "claude_code_session", "id": SESSION,
+                                "via": "fork"}]},
+                 dict(human("f1", "branch off", "2026-09-01T11:00:00.000Z"),
+                      sessionId=FORK)]
+                + copy
+                + [dict(assistant("req_2", "2026-09-01T11:00:01.000Z"),
+                        sessionId=FORK)])
+
+    def check(self):
+        self.assertEqual(
+            self.rows("SELECT request_id, session_id, prompt_id, "
+                      "output_tokens FROM api_requests ORDER BY request_id"),
+            [("req_1", SESSION, "p1", 500), ("req_2", FORK, "f1", 100)])
+        self.assertEqual(self.rows("SELECT session_id FROM tool_calls"),
+                         [(SESSION,)])
+        self.assertEqual(self.rows("SELECT session_id FROM edits"),
+                         [(SESSION,)])
+        self.assertEqual(self.rows(
+            "SELECT parent_session_id, derived_via FROM sessions "
+            "WHERE session_id=?", FORK), [(SESSION, "fork")])
+
+    def test_parent_read_first(self):
+        self.write(self.parent())
+        self.ingest()
+        self.write(self.fork(), session=FORK)
+        self.ingest()
+        self.check()
+
+    def test_fork_read_first(self):
+        self.write(self.fork(), session=FORK)
+        self.ingest()
+        self.write(self.parent())
+        self.ingest()
+        self.check()
+
+
+class UnusualFileLayouts(TranscriptCase):
+    """Files the recursive glob reaches that are not <session>.jsonl or
+    <session>/subagents/agent-<id>.jsonl. Neither occurs on the machine this
+    was written on; the layouts are the ones Claude Code documents."""
+
+    def test_an_orphaned_branch_is_filed_under_its_session(self):
+        main = self.write([human("p1", "go", "2026-09-01T10:00:00.000Z"),
+                           assistant("req_1", "2026-09-01T10:00:01.000Z")])
+        orphan = os.path.join(self.projects, PROJECT,
+                              SESSION + ".orphaned-1790000000000-ab12.jsonl")
+        write_lines(orphan, [human("p9", "abandoned branch",
+                                   "2026-09-01T09:00:00.000Z"),
+                             assistant("req_9", "2026-09-01T09:00:01.000Z")])
+        self.ingest()
+        self.assertEqual(self.rows("SELECT DISTINCT session_id FROM "
+                                   "api_requests"), [(SESSION,)])
+        self.assertEqual(self.rows("SELECT session_id, transcript_path "
+                                   "FROM sessions"), [(SESSION, main)])
+
+    def test_an_orphaned_file_without_session_ids_uses_the_id_part(self):
+        orphan = os.path.join(self.projects, PROJECT,
+                              SESSION + ".orphaned-1790000000000-ab12.jsonl")
+        entries = [human("p9", "x", "2026-09-01T09:00:00.000Z"),
+                   assistant("req_9", "2026-09-01T09:00:01.000Z")]
+        for e in entries:
+            del e["sessionId"]
+        write_lines(orphan, entries)
+        self.ingest()
+        self.assertEqual(self.one("SELECT session_id FROM api_requests"),
+                         SESSION)
+
+    def test_a_workflow_subagent_is_found_below_subagents(self):
+        path = os.path.join(self.projects, PROJECT, SESSION, "subagents",
+                            "workflows", "run-0001", "agent-wf42.jsonl")
+        entries = [
+            entry(type="user", promptId="p1", agentId="wf42",
+                  isSidechain=True, timestamp="2026-09-01T10:00:00.000Z",
+                  message={"role": "user", "content": "go"}),
+            assistant("req_W", "2026-09-01T10:00:01.000Z", agent="wf42")]
+        for e in entries:
+            del e["sessionId"]      # so only the path can name the session
+        write_lines(path, entries)
+        self.assertTrue(ji.is_subagent_transcript(path))
+        self.assertEqual(ji.agent_id_from_path(path), "wf42")
+        self.assertEqual(ji.session_from_subagent_path(path), SESSION)
+        self.ingest()
+        self.assertEqual(self.rows("SELECT session_id, agent_name FROM "
+                                   "api_requests"), [(SESSION, "wf42")])
+        self.assertEqual(self.rows("SELECT agent_id, session_id FROM agents"),
+                         [("wf42", SESSION)])
+
+
+class NestedAgents(NestedAgentFixture, TranscriptCase):
+    """A subagent's own launch result fills the agents row and names it as
+    the parent of the child's requests; a main-thread launch names none."""
+
+    def test_the_parent_and_the_launch_totals(self):
+        self.write_subagent(self.AGENT, self.subagent_entries("req_A"))
+        self.write_parent()
+        self.ingest()
+        self.assertEqual(self.rows(
+            "SELECT request_id, parent_agent_id FROM api_requests "
+            "ORDER BY request_id"), [("req_A", self.PARENT), ("req_P", None)])
+        self.assertEqual(self.rows(
+            "SELECT subagent_type, duration_ms, tool_uses, total_tokens, "
+            "tool_use_id FROM agents WHERE agent_id=?", self.AGENT),
+            [("general-purpose", 60000, 4, 9000, "toolu_launch_cc33")])
 
 
 if __name__ == "__main__":

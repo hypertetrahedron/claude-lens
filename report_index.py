@@ -136,20 +136,27 @@ def _describe(name):
     return (name[:-5].replace("-", " ").replace("_", " "), "Report")
 
 
-def entries(redact=False):
+def entries(redact=False, base=None):
     """Every report to link: the live pages first, then reports/ newest-first.
 
     `redact` leaves out what a --no-prompt-text build withholds: the
     conversations index lists prompt text, and the /insights link is a file:
     URL under the home directory, so it names the account.
+
+    `base` is where the dashboard and its conversations were written
+    (build_dashboard.py --out); the digests stay in this project's reports/,
+    so from anywhere else they are linked by file: URL rather than by a
+    relative path that would lead nowhere.
     """
+    base = base or BASE
+    elsewhere = os.path.abspath(base) != os.path.abspath(BASE)
     out = []
-    dash = os.path.join(BASE, "dashboard.html")
+    dash = os.path.join(base, "dashboard.html")
     if os.path.exists(dash):
         out.append({"href": "dashboard.html", "title": "Usage dashboard",
                     "kind": "Live dashboard", "mtime": _mtime(dash),
                     "primary": True})
-    for extra in (() if redact else (_conversations(BASE), _insights_report())):
+    for extra in (() if redact else (_conversations(base), _insights_report())):
         if extra:
             out.append(extra)
 
@@ -168,7 +175,9 @@ def entries(redact=False):
                 except OSError:
                     mtime = 0.0
                 title, kind = _describe(name)
-                archived.append({"href": f"reports/{name}", "title": title,
+                href = (_file_url(os.path.join(REPORTS, name)) if elsewhere
+                        else f"reports/{name}")
+                archived.append({"href": href, "title": title,
                                  "kind": kind, "mtime": mtime,
                                  "primary": False})
     except OSError:
@@ -210,7 +219,7 @@ def _atomic_write(path, text):
         raise
 
 
-def build(output=None, redact=False):
+def build(output=None, redact=False, base=None):
     """(Re)write index.html. Returns the path written.
 
     The destination is resolved at call time rather than bound as a default,
@@ -218,10 +227,11 @@ def build(output=None, redact=False):
     tests need in order not to write into the working copy.
 
     `redact` is entries()'s: a redacted dashboard build asks for an index that
-    does not link what that build withheld.
+    does not link what that build withheld. `base` is entries()'s too, and
+    when given the index is written there unless `output` says otherwise.
     """
-    output = output or OUTPUT
-    items = entries(redact)
+    output = output or (os.path.join(base, "index.html") if base else OUTPUT)
+    items = entries(redact, base)
     rows = "".join(
         "<tr class='{cls}'><td><a href='{href}'>{title}</a></td>"
         "<td class='muted'>{kind}</td><td class='n muted'>{when}</td></tr>".format(

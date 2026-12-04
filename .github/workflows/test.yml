@@ -1,0 +1,41 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.9", "3.13"]
+    steps:
+      # actions are pinned by commit SHA; the tag each one was resolved from is in the comment
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      # Standard library only: there is nothing to pip install.
+      - name: test_pricing
+        run: python test_pricing.py
+      - name: test_receiver
+        run: python test_receiver.py
+      - name: test_ingest
+        run: python test_ingest.py
+      - name: test_build
+        run: python test_build.py
+      - name: test_sources
+        run: python test_sources.py
+      - name: test_install
+        run: python test_install.py

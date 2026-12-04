@@ -72,7 +72,7 @@ def decode_ctx(table, strings):
         out.append({"session": None, "t": acc, "ctx": cols["ctx"][i],
                     "cr": cols["cr"][i], "cw": cols["cw"][i], "model": None,
                     "miss": 0, "cause": None, "event": None, "turn": 0,
-                    "tools": cols["tools"][i], "terr": 0})
+                    "tools": cols["tools"][i], "terr": 0, "tl": []})
     for key in ("session", "model"):
         runs = table["runs"][key]
         for k, (start, idx) in enumerate(runs):
@@ -90,6 +90,11 @@ def decode_ctx(table, strings):
         out[i]["turn"] = 1
     for i, n in table["sparse"]["terr"]:
         out[i]["terr"] = n
+    # The template makes {name, n, err, ms, bytes} objects of these; a list
+    # in the same order compares directly against the undecoded point.
+    for i, tl in table["sparse"]["tl"]:
+        out[i]["tl"] = [([strings[a[0]]] + list(a[1:]) + [None] * 5)[:5]
+                        for a in tl]
     return out
 
 
@@ -744,6 +749,35 @@ class Sessions(Fixture):
         self.assertEqual([p[te] for p in points if p[0] == "sess-a"],
                          [0, 1, 0, 0, 0, 0])
 
+    def test_tool_breakdown_names_the_calls_each_request_carried(self):
+        """`tl` is `tools` split by name, and must add up to it exactly.
+
+        The timeline's tool lane reports this under the pointer, so a
+        breakdown that disagreed with the bar it is describing would be two
+        answers to one question.
+        """
+        _, rows, _ = self.collect()
+        sess = bd.session_rows(rows)
+        points, _ = bd.ctx_points([s["id"] for s in sess])
+        ti = bd.CTX_COLUMNS.index("tools")
+        te = bd.CTX_COLUMNS.index("terr")
+        tl = bd.CTX_COLUMNS.index("tl")
+        for p in points:
+            self.assertEqual(sum(a[1] for a in p[tl]), p[ti])
+            self.assertEqual(sum(a[2] for a in p[tl]), p[te])
+        a = [p for p in points if p[0] == "sess-a"]
+        self.assertEqual([x[0] for x in a[0][tl]], ["Bash"])
+        names = {x[0]: x for x in a[1][tl]}
+        self.assertEqual(names["Bash"][1:3], [1, 1])    # the failing Bash
+        self.assertIn("Agent", names)
+        # Skills go out under the same Skill:<name> spelling the prompt rows
+        # use; the one the fixture recorded no name for stays a bare "Skill".
+        self.assertEqual(names["Skill:house-style"][1], 2)
+        self.assertEqual(names["Skill"][1], 1)
+        # Most-called first.
+        counts = [x[1] for x in a[1][tl]]
+        self.assertEqual(counts, sorted(counts, reverse=True))
+
     def test_turn_flags_mark_the_first_request_of_each_prompt(self):
         """One flag per prompt, on its first request, folded turns included.
 
@@ -872,6 +906,9 @@ class Payload(Fixture):
         saved = (bd.OUTPUT, report_index.OUTPUT)
         bd.OUTPUT = out
         report_index.OUTPUT = os.path.join(self.tmp, "index.html")
+        # cleanupPeriodDays is read from the user's own settings unless told
+        # otherwise; a test must not depend on this machine's.
+        kw.setdefault("settings_paths", [])
         try:
             bd.build(self.con, check_receiver=False, **kw)
         finally:
@@ -918,6 +955,13 @@ class Payload(Fixture):
         for name in bd.COLUMNS:
             col = p["cols"][name]
             if col == 0:               # the "nothing to carry" sentinel
+                continue
+            if name in bd.PAIR_COLUMNS:
+                # [row index, value] pairs: one per row that has a value,
+                # each pointing at a real row, none twice.
+                idx = [i for i, _ in col]
+                self.assertEqual(len(idx), len(set(idx)), name)
+                self.assertTrue(all(0 <= i < n for i in idx), name)
                 continue
             self.assertEqual(len(col), n, f"column {name} is the wrong length")
 
@@ -1569,6 +1613,623 @@ class DigestWeek(Fixture):
         # the fixture's four tool calls plus its four Skill calls
         self.assertEqual(sum(t[1] for t in everything["tools"]), 8)
         self.assertEqual(sum(t[1] for t in early["tools"]), 1)
+
+
+GATEWAY = "deepseek/deepseek-v4-pro"      # a model pricing.py cannot price
+
+
+def pairs(col, n):
+    """A PAIR_COLUMNS column spread back over `n` rows (rehydrate()'s job)."""
+    out = [None] * n
+    for i, v in (col or ()):
+        out[i] = v
+    return out
+
+
+class WebSearchFee(Fixture):
+    """$0.01 a search on estimated rows; never on a row the CLI costed."""
+
+    def setUp(self):
+        super().setUp()
+        db.upsert_session(self.con, "sess-w", project="pw", cwd="/work/pw",
+                          first_ts=ts(30), last_ts=ts(32))
+        db.upsert_prompt(self.con, "pw", "sess-w", "pw", ts(30), "search",
+                         "jsonl", 0, None, "human")
+        db.insert_requests_jsonl(self.con, [
+            # Estimated here: three searches among five server tool uses.
+            request("w1", "pw", "sess-w", ts(30), OPUS, input_tokens=1000,
+                    output_tokens=100, web_search_requests=3,
+                    server_tool_requests=5),
+            # Costed by the CLI, whose figure already holds its search fee.
+            request("w2", "pw", "sess-w", ts(31), OPUS, input_tokens=1000,
+                    output_tokens=100, web_search_requests=2,
+                    server_tool_requests=2, cost_usd=0.5),
+            # An older transcript: server tools known, searches not.
+            request("w3", "pw", "sess-w", ts(32), OPUS, input_tokens=1000,
+                    output_tokens=100, server_tool_requests=4),
+        ])
+        self.con.commit()
+
+    def test_fee_only_on_estimated_rows(self):
+        by_id, _, _ = self.collect()
+        rate = pricing.resolve(OPUS, ts(30))
+        tokens = pricing.cost_at(rate, 1000, 100)
+        want = tokens + 0.03 + 0.5 + tokens
+        self.assertAlmostEqual(by_id["pw"]["cost"], want, places=4)
+
+    def test_web_searches_count_real_searches_where_known(self):
+        by_id, _, _ = self.collect()
+        # 3 + 2 real searches, then the old figure for the request that has
+        # no search count: 4 server tool uses.
+        self.assertEqual(by_id["pw"]["web_searches"], 9)
+
+    def test_blocks_bill_the_fee_too(self):
+        blocks, _ = bd.compute_blocks(self.con, now=T0 + timedelta(hours=2),
+                                      days=365)
+        rows = self.collect()[1]
+        in_block = sum(r["cost"] for r in rows if r["ts"] >= ts(0)
+                       and r["session"] in ("sess-a", "sess-b", "sess-w"))
+        self.assertAlmostEqual(blocks[-1]["cost"], in_block, places=3)
+
+
+class CliCostFill(Fixture):
+    """Claude Code's own figure stands in for a model nothing here can price."""
+
+    def setUp(self):
+        super().setUp()
+        db.upsert_session(self.con, "sess-g", project="pg", cwd="/work/pg",
+                          first_ts=ts(40), last_ts=ts(45))
+        for pid, when in (("pg1", 40), ("pg2", 42)):
+            db.upsert_prompt(self.con, pid, "sess-g", "pg", ts(when), pid,
+                             "jsonl", 0, None, "human")
+        db.insert_requests_jsonl(self.con, [
+            request("g1", "pg1", "sess-g", ts(40), GATEWAY, input_tokens=900,
+                    output_tokens=100, skill="house-style"),
+            request("g2", "pg2", "sess-g", ts(42), GATEWAY, input_tokens=2500,
+                    output_tokens=500),
+            request("g3", "pg1", "sess-g", ts(41), OPUS, input_tokens=100,
+                    output_tokens=10),
+        ])
+        self.con.commit()
+
+    def _record(self, gateway_tokens=4000, gateway_usd=0.8):
+        usage = {GATEWAY: {"inputTokens": gateway_tokens - 600,
+                           "outputTokens": 600, "cacheReadInputTokens": 0,
+                           "cacheCreationInputTokens": 0, "costUSD": gateway_usd},
+                 OPUS: {"inputTokens": 100, "outputTokens": 10,
+                        "costUSD": 0.001}}
+        # has_unknown=1: what the CLI writes when a session used a model it
+        # has no rate for, as every gateway model is.
+        db.upsert_cli_cost(self.con, [("sess-g", gateway_usd + 0.001,
+                                       json.dumps(usage), 1, 2, 3, 0, 0, 1,
+                                       None, "jsonl")])
+        self.con.commit()
+
+    def test_unpriced_rows_take_their_share_by_tokens(self):
+        self._record()
+        by_id, _, _ = self.collect()
+        g1 = next(m for m in by_id["pg1"]["models"] if m["model"] == GATEWAY)
+        g2 = next(m for m in by_id["pg2"]["models"] if m["model"] == GATEWAY)
+        self.assertAlmostEqual(g1["cost"], 0.2, places=4)
+        self.assertAlmostEqual(g2["cost"], 0.6, places=4)
+        self.assertTrue(by_id["pg1"]["est"] and by_id["pg2"]["est"],
+                        "a share of a session total is an estimate")
+        self.assertEqual(bd.CLI_FILLED[GATEWAY]["rows"], 2)
+        e = bd.UNPRICED[GATEWAY]
+        self.assertEqual((e["uncosted_rows"], e["filled_rows"]), (0, 2))
+        # The skill that drove g1 is charged its share too.
+        self.assertIn(["skill", "house-style", round(0.2, 6)],
+                      by_id["pg1"]["attr"])
+
+    def test_a_fallback_rate_is_called_an_estimate(self):
+        # _record() sets hasUnknownModelCost, as the CLI does for a model it
+        # has no rate for: its figure is then its own fallback estimate.
+        self._record()
+        self.collect()
+        self.assertTrue(bd.CLI_FILLED[GATEWAY]["fallback"])
+        self.assertIn("fallback rate", bd.cli_filled_notice(bd.CLI_FILLED))
+
+    def test_a_record_that_does_not_cover_the_requests_is_not_spent(self):
+        # 5,000 tokens against the 4,000 found: a different set of requests.
+        self._record(gateway_tokens=5000)
+        by_id, _, _ = self.collect()
+        g2 = next(m for m in by_id["pg2"]["models"] if m["model"] == GATEWAY)
+        self.assertEqual(g2["cost"], 0.0)
+        self.assertNotIn(GATEWAY, bd.CLI_FILLED)
+        self.assertEqual(bd.UNPRICED[GATEWAY]["uncosted_rows"], 2)
+
+    def test_blocks_follow_the_fill(self):
+        self._record()
+        self.collect()
+        rates = {("sess-g", GATEWAY): 0.8 / 4000}
+        now = T0 + timedelta(hours=2)
+        plain, _ = bd.compute_blocks(self.con, now=now, days=365)
+        filled, _ = bd.compute_blocks(self.con, now=now, days=365,
+                                      fill_rates=rates)
+        self.assertAlmostEqual(filled[-1]["cost"] - plain[-1]["cost"], 0.8,
+                               places=4)
+        self.assertEqual(filled[-1]["unpriced"], 0)
+        self.assertGreater(plain[-1]["unpriced"], 0)
+
+    def test_the_payload_says_where_the_money_came_from(self):
+        self._record()
+        p = Payload._payload(self)
+        notes = " ".join(p["notices"])
+        self.assertIn("Claude Code's own per-session figure", notes)
+        self.assertIn(GATEWAY, notes)
+        entry = next(u for u in p["unpriced"] if u["model"] == GATEWAY)
+        self.assertEqual((entry["uncosted"], entry["filled"]), (0, 2))
+        cols = p["sessions"]["cols"]
+        i = [p["strings"][x] for x in cols["id"]].index("sess-g")
+        self.assertAlmostEqual(cols["cli_cost"][i], 0.801, places=4)
+
+
+class WebSearchGap(Fixture):
+    """The WebSearch tool's own request never reaches the transcript, so a
+    session that searched is estimated low; the page says so in words."""
+
+    def _sessions(self, cli_usd):
+        # upsert_cli_cost never lowers a stored total, so start clean
+        self.con.execute("DELETE FROM cli_cost")
+        db.upsert_cli_cost(self.con, [("sess-b", cli_usd, "{}", 0, 0, 0, 0, 0,
+                                       0, None, "jsonl")])
+        self.con.commit()
+        _, rows, _ = self.collect()
+        return {x["id"]: x for x in bd.session_rows(rows)}
+
+    def test_a_higher_cli_figure_with_searches_is_explained(self):
+        db.insert_tool_call(self.con, "toolu_ws", "p3", "sess-b", ts(10),
+                            "WebSearch", None, "jsonl", None, 10, 100, 0)
+        self.con.commit()
+        self.assertEqual(self._sessions(50.0)["sess-b"]["ws_gap"], 1)
+
+    def test_no_searches_or_no_gap_says_nothing(self):
+        self.assertEqual(self._sessions(50.0)["sess-b"]["ws_gap"], 0)
+        db.insert_tool_call(self.con, "toolu_ws", "p3", "sess-b", ts(10),
+                            "WebSearch", None, "jsonl", None, 10, 100, 0)
+        self.con.commit()
+        self.assertEqual(self._sessions(0.0001)["sess-b"]["ws_gap"], 0)
+
+
+class PricingReconciliation(Fixture):
+    NOW = T0 + timedelta(days=1)
+
+    def _session(self, sid, usage):
+        db.upsert_session(self.con, sid, project="pr", first_ts=ts(0),
+                          last_ts=ts(5))
+        db.upsert_cli_cost(self.con, [(sid, 1.0, json.dumps(usage), 0, 0, 0,
+                                       0, 0, 0, None, "jsonl")])
+        self.con.commit()
+        return bd.load_cli_costs(self.con)
+
+    def _usage(self, model, usd, **tok):
+        u = {"inputTokens": 200000, "outputTokens": 50000,
+             "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0,
+             "costUSD": usd}
+        u.update(tok)
+        return {model: u}
+
+    def _estimate(self, model, long_prompt=False):
+        rate = pricing.resolve(model, ts(0))
+        return pricing.cost_at(rate, 200000, 50000, long_prompt=long_prompt)
+
+    def test_a_rate_that_disagrees_is_named(self):
+        est = self._estimate(OPUS)
+        cli = self._session("sess-r", self._usage(OPUS, est * 1.10))
+        check = bd.pricing_check(self.con, cli, now=self.NOW)
+        self.assertEqual([c["model"] for c in check], [OPUS])
+        self.assertAlmostEqual(check[0]["pct"], 10.0, places=1)
+        self.assertIn(f"pricing for {OPUS} disagrees with Claude Code's own "
+                      "figure by 10%", bd.pricing_check_notice(check))
+
+    def test_agreement_says_nothing(self):
+        cli = self._session("sess-r", self._usage(OPUS, self._estimate(OPUS)))
+        self.assertEqual(bd.pricing_check(self.con, cli, now=self.NOW), [])
+        self.assertIsNone(bd.pricing_check_notice([]))
+
+    def test_old_sessions_are_left_out(self):
+        cli = self._session("sess-r", self._usage(OPUS, 99.0))
+        later = self.NOW + timedelta(days=bd.RECONCILE_DAYS + 1)
+        self.assertEqual(bd.pricing_check(self.con, cli, now=later), [])
+
+    def test_a_long_prompt_card_is_bounded_not_guessed(self):
+        model = "claude-haiku-5-5"
+        lo, hi = self._estimate(model), self._estimate(model, True)
+        between = self._session("sess-r", self._usage(model, (lo + hi) / 2))
+        self.assertEqual(bd.pricing_check(self.con, between, now=self.NOW), [])
+        above = self._session("sess-r2", self._usage(model, hi * 1.5))
+        # Sessions are summed per model; this one alone, so the gap is its own.
+        check = bd.pricing_check(self.con, {"sess-r2": above["sess-r2"]},
+                                 now=self.NOW)
+        self.assertEqual(check[0]["model"], model)
+        self.assertAlmostEqual(check[0]["pct"], 50.0, places=0)
+
+
+class SessionTitles(Fixture):
+    def test_a_users_rename_beats_every_generated_name(self):
+        db.set_session_title(self.con, "sess-a", "Desktop title")
+        db.set_session_fields(self.con, "sess-a", custom_title="My name",
+                              ai_title="AI name")
+        db.set_session_fields(self.con, "sess-b", ai_title="AI only")
+        db.set_session_title(self.con, "sess-c", "Desktop only")
+        db.set_session_fields(self.con, "sess-c", ai_title="AI loses")
+        self.con.commit()
+        _, rows, _ = self.collect()
+        titles = {s["id"]: s["title"] for s in bd.session_rows(rows)}
+        self.assertEqual(titles["sess-a"], "My name")
+        self.assertEqual(titles["sess-b"], "AI only")
+        self.assertEqual(titles["sess-c"], "Desktop only")
+        self.assertEqual(bd.session_name(None, None, None), None)
+
+    def test_conversation_pages_and_digest_use_it(self):
+        db.set_session_fields(self.con, "sess-a", custom_title="Parser <work>")
+        self.con.commit()
+        info = conversations._session_info(self.con)
+        sub = conversations._session_sub(info["sess-a"])
+        self.assertIn("session <b>Parser &lt;work&gt;</b>", sub)
+        _, page = Digest._run(self, WED)
+        self.assertIn("Parser &lt;work&gt;", page)
+
+
+class CostAttribution(Fixture):
+    def setUp(self):
+        super().setUp()
+        db.upsert_prompt(self.con, "pa", "sess-b", "proj2", ts(20), "attr",
+                         "jsonl", 0, None, "human")
+        db.insert_requests_jsonl(self.con, [
+            request("a1", "pa", "sess-b", ts(20), OPUS, input_tokens=1000,
+                    output_tokens=100, skill="house-style", plugin="acme",
+                    mcp_server="github"),
+            request("a2", "pa", "sess-b", ts(21), OPUS, input_tokens=2000,
+                    output_tokens=100, mcp_server="github"),
+            request("a3", "pa", "sess-b", ts(22), OPUS, input_tokens=500,
+                    output_tokens=50),
+        ])
+        self.con.commit()
+
+    def test_each_dimension_sums_its_requests(self):
+        by_id, _, _ = self.collect()
+        rate = pricing.resolve(OPUS, ts(20))
+        c1 = pricing.cost_at(rate, 1000, 100)
+        c2 = pricing.cost_at(rate, 2000, 100)
+        attr = {(d, n): c for d, n, c in by_id["pa"]["attr"]}
+        self.assertAlmostEqual(attr[("skill", "house-style")], c1, places=6)
+        self.assertAlmostEqual(attr[("plugin", "acme")], c1, places=6)
+        self.assertAlmostEqual(attr[("mcp", "github")], c1 + c2, places=6)
+        # a3 drove nothing: the row costs more than any dimension holds.
+        self.assertGreater(by_id["pa"]["cost"], c1 + c2)
+
+    def test_repricing_scales_the_attribution_with_the_row(self):
+        before = {(d, n): c for d, n, c in self.collect()[0]["pa"]["attr"]}
+        db.set_run_cost(self.con, "sess-b", 10.0, 2, "test")
+        self.con.commit()
+        by_id, _, _ = self.collect()
+        after = {(d, n): c for d, n, c in by_id["pa"]["attr"]}
+        self.assertGreater(after[("mcp", "github")], before[("mcp", "github")])
+        ratio = after[("mcp", "github")] / before[("mcp", "github")]
+        self.assertAlmostEqual(after[("plugin", "acme")],
+                               before[("plugin", "acme")] * ratio, places=5)
+
+
+class TurnsHooksAndFailures(Fixture):
+    def setUp(self):
+        super().setUp()
+        db.insert_event(self.con, "sess-a", ts(5), "turn", "p1", value=42000)
+        # p2 folds into p1, so its turn time is p1's too
+        db.insert_event(self.con, "sess-a", ts(6), "turn", "p2", value=8000)
+        db.insert_event(self.con, "sess-a", ts(7), "stop_failure", "p1",
+                        detail="hook_error")
+        db.insert_event(self.con, "sess-b", ts(11), "refusal", "p3")
+        db.insert_event(self.con, "sess-a", ts(8), "stop_hooks", "p1",
+                        detail="1", value=3)
+        db.insert_event(self.con, "sess-b", ts(12), "hook_error", "p3")
+        self.con.commit()
+
+    def test_per_prompt_turn_time_and_failures(self):
+        by_id, _, _ = self.collect()
+        self.assertEqual(by_id["p1"]["turn_ms"], 50000)
+        self.assertEqual(by_id["p1"]["fails"], [["stop_failure", 1]])
+        self.assertEqual(by_id["p3"]["fails"], [["refusal", 1]])
+        self.assertIsNone(by_id["p0"]["turn_ms"])
+
+    def test_session_hook_counts(self):
+        _, rows, _ = self.collect()
+        s = {x["id"]: x for x in bd.session_rows(rows)}
+        self.assertEqual((s["sess-a"]["hooks"], s["sess-a"]["hook_err"]), (3, 1))
+        self.assertEqual((s["sess-b"]["hooks"], s["sess-b"]["hook_err"]), (0, 1))
+
+    def test_the_transcripts_error_summary_and_telemetry_do_not_add_up(self):
+        """stop_hooks detail is "N error(s): ..."; hook_error rows are
+        telemetry's view of failures that may be the same ones."""
+        db.insert_event(self.con, "sess-c", ts(0, days=-6), "stop_hooks",
+                        "p0", detail="2 errors: lint failed", value=5)
+        for i in range(3):
+            db.insert_event(self.con, "sess-c", ts(i, days=-6), "hook_error",
+                            "p0", detail=f"PreToolUse blocking=0 error={i}")
+        self.con.commit()
+        self.assertEqual(bd.session_hooks(self.con)["sess-c"], [5, 3])
+
+    def test_tool_errors_counts_turn_failures(self):
+        self.assertEqual(bd.tool_errors(self.con)["turn_fails"],
+                         {"stop_failure": 1, "refusal": 1})
+
+
+class PromptKinds(Fixture):
+    def test_harness_turns_are_never_human(self):
+        # A scheduled run with no human prompt before it stands alone.
+        db.upsert_prompt(self.con, "ps", "sess-b", "proj2", ts(9),
+                         "<scheduled-task>nightly</scheduled-task>", "jsonl",
+                         1, None, "scheduled")
+        db.insert_requests_jsonl(self.con, [request(
+            "s1", "ps", "sess-b", ts(9), OPUS, input_tokens=10,
+            output_tokens=10)])
+        self.con.commit()
+        by_id, _, _ = self.collect()
+        self.assertEqual(by_id["ps"]["pkind"], "scheduled")
+        self.assertIsNone(by_id["p1"]["pkind"])
+        self.assertEqual(by_id["p1"]["folded"], [["task-notification", 1]])
+
+    def test_a_background_sessions_prompts_say_so(self):
+        db.set_session_fields(self.con, "sess-b", session_kind="bg")
+        self.con.commit()
+        by_id, _, _ = self.collect()
+        self.assertEqual(by_id["p3"]["pkind"], bd.BACKGROUND_KIND)
+        self.assertIsNone(by_id["p1"]["pkind"])
+
+
+class RequestDetail(Fixture):
+    def test_substitution_thinking_iterations_and_advisor(self):
+        db.insert_requests_jsonl(self.con, [
+            # Asked by alias, served by that family: nothing to report.
+            request("q1", "p3", "sess-b", ts(10, days=0) , OPUS,
+                    requested_model="opus", output_tokens=1),
+            request("q2", "p3", "sess-b", ts(11), SONNET,
+                    requested_model="claude-opus-5", thinking_ms=1500,
+                    iterations=3, advisor_model=OPUS, output_tokens=1),
+        ])
+        self.con.commit()
+        by_id, _, _ = self.collect()
+        rq = by_id["p3"]["rq"]
+        self.assertEqual(rq["sub"], [["claude-opus-5", SONNET, 1]])
+        self.assertEqual(rq["think_ms"], 1500)
+        self.assertEqual((rq["iter_n"], rq["iter_max"]), (1, 3))
+        self.assertEqual(rq["adv"], [OPUS])
+        # An advisor that is the serving model itself says nothing.
+        db.insert_requests_jsonl(self.con, [request(
+            "q3", "p0", "sess-c", ts(1, days=-6), OPUS, advisor_model=OPUS,
+            output_tokens=1)])
+        self.con.commit()
+        self.assertIsNone(self.collect()[0]["p0"]["rq"])
+        self.assertIsNone(by_id["p0"]["rq"])
+        self.assertTrue(bd._same_model("claude-opus-5-20260101",
+                                       "claude-opus-5"))
+        self.assertFalse(bd._same_model("claude-opus-5-5", "claude-opus-5"))
+        # a gateway's spelling of the same Claude model (seen on real data)
+        self.assertTrue(bd._same_model("claude-sonnet-5-5",
+                                       "anthropic/claude-sonnet-5.5"))
+        self.assertFalse(bd._same_model("claude-opus-5-5",
+                                        "deepseek/deepseek-v4.1-flash"))
+
+
+class LineagePrsAccounts(Fixture):
+    def test_session_rows_carry_them_safely(self):
+        db.set_session_fields(self.con, "sess-b", parent_session_id="sess-a",
+                              derived_via="fork",
+                              account_uuid="11111111-2222-3333-4444-555555555555")
+        db.insert_pr_links(self.con, [
+            ("sess-b", "https://github.com/acme/app/pull/7", 7, "acme/app",
+             ts(12)),
+            ("sess-b", "javascript:alert(1)", 8, "acme/app", ts(12)),
+        ])
+        db.upsert_session(self.con, "sess-b", entrypoint="claude-vscode")
+        self.con.commit()
+        _, rows, _ = self.collect()
+        s = {x["id"]: x for x in bd.session_rows(rows)}["sess-b"]
+        self.assertEqual((s["parent"], s["via"]), ("sess-a", "fork"))
+        self.assertRegex(s["account"], r"^[0-9a-f]{8}$")
+        self.assertNotIn("1111", s["account"])
+        self.assertEqual(s["prs"], [["https://github.com/acme/app/pull/7",
+                                     "acme/app#7"]])
+        self.assertEqual(s["entry"], "claude-vscode")
+        sub = conversations._session_sub(
+            conversations._session_info(self.con)["sess-b"])
+        self.assertIn("forked from", sub)
+        self.assertIn("acme/app#7", sub)
+        self.assertNotIn("javascript", sub)
+
+
+class ShapeChangeCause(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="claude-lens-shape-")
+        self.con = db.connect(os.path.join(self.tmp, "metrics.db"))
+        db.upsert_prompt(self.con, "x1", "sx", "p", ts(0), "t", "jsonl", 0,
+                         None, "human")
+        db.insert_requests_jsonl(self.con, [
+            request("h1", "x1", "sx", ts(0), OPUS, cache_create_tokens=9000,
+                    cache_1h_tokens=9000, shape_hash="A"),
+            request("h2", "x1", "sx", ts(1), OPUS, cache_read_tokens=9000,
+                    cache_create_tokens=10, cache_1h_tokens=10,
+                    shape_hash="A"),
+            # Two minutes later, same model and effort, a new shape: a miss.
+            request("h3", "x1", "sx", ts(3), OPUS, cache_create_tokens=9100,
+                    cache_1h_tokens=9100, shape_hash="B"),
+        ])
+        self.con.commit()
+
+    def tearDown(self):
+        self.con.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _cause(self):
+        _, _, ctx = bd.cache_scan(self.con)
+        return [p[6] for p in ctx["sx"] if p[5]]
+
+    def test_a_new_shape_explains_the_miss(self):
+        self.assertEqual(self._cause(), ["shape_change"])
+
+    def test_the_switch_turns_it_off(self):
+        saved = bd.SHAPE_CAUSE
+        bd.SHAPE_CAUSE = False
+        try:
+            self.assertEqual(self._cause(), ["unknown"])
+        finally:
+            bd.SHAPE_CAUSE = saved
+
+
+class Retention(Fixture):
+    def setUp(self):
+        super().setUp()
+        gone = os.path.join(self.tmp, "deleted", "old.jsonl")
+        db.upsert_session(self.con, "sess-old", project="o",
+                          transcript_path=gone)
+        # A remote host's session whose cache file is gone does not count:
+        # this machine's cleanupPeriodDays says nothing about that host.
+        db.upsert_session(self.con, "sess-remote", project="r",
+                          source_label="somehost", transcript_path=gone)
+        db.insert_event(self.con, None, ts(0), "retention_sweep", value=12)
+        self.con.commit()
+
+    def test_missing_local_transcripts_are_counted_and_explained(self):
+        rt = bd.retention_status(self.con, paths=[])
+        self.assertEqual((rt["missing"], rt["days"], rt["swept"]), (1, 30, 12))
+        note = bd.retention_notice(rt)
+        self.assertIn("1 of this machine's 2 session(s)", note)
+        self.assertIn("can no longer be re-parsed", note)
+        self.assertIn("12 transcript(s)", note)
+        self.assertIn('set "cleanupPeriodDays"', note)
+
+    def test_a_raised_period_is_read_and_not_lectured(self):
+        user = os.path.join(self.tmp, "settings.json")
+        managed = os.path.join(self.tmp, "managed-settings.json")
+        with open(user, "w", encoding="utf-8") as f:
+            json.dump({"cleanupPeriodDays": 90}, f)
+        with open(managed, "w", encoding="utf-8") as f:
+            json.dump({"cleanupPeriodDays": 365}, f)
+        rt = bd.retention_status(self.con, paths=[user, managed])
+        self.assertEqual(rt["days"], 365, "the later (managed) file wins")
+        note = bd.retention_notice(rt)
+        self.assertIn("(365 days)", note)
+        self.assertNotIn("To keep transcripts longer", note)
+
+    def test_it_reaches_the_notice_bar(self):
+        p = Payload._payload(self)
+        self.assertTrue(any("cleanupPeriodDays" in n for n in p["notices"]))
+
+
+class RetiredModels(unittest.TestCase):
+    def test_retired_and_retiring_are_annotated(self):
+        got = bd.model_status({"claude-sonnet-4-5-20250929", "claude-opus-4-5",
+                               OPUS, "deepseek/x"}, today="2026-12-04")
+        self.assertEqual(got["claude-sonnet-4-5-20250929"],
+                         ["retired", "2026-11-30"])
+        self.assertEqual(got["claude-opus-4-5"], ["active", "2027-01-22"])
+        self.assertNotIn(OPUS, got)
+        self.assertNotIn("deepseek/x", got)
+
+
+class QuerySourceGroups(Fixture):
+    def test_plugin_calls_are_neither_main_nor_subagent(self):
+        self.assertEqual(bd.qs_group("plugin_model_complete"), "plugin")
+        self.assertEqual(bd.qs_group("plugin_model_classify"), "plugin")
+        self.assertEqual(bd.qs_group("repl_main_thread"), "main")
+        self.assertEqual(bd.qs_group(None), "main")
+        self.assertEqual(bd.qs_group("agent:builtin:Explore"), "subagent")
+        self.assertEqual(bd.qs_group("away_summary"), "side")
+        db.insert_requests_jsonl(self.con, [
+            request("pl1", "p3", "sess-b", ts(11), OPUS, input_tokens=1000,
+                    output_tokens=100, query_source="plugin_model_complete"),
+            request("sd1", "p3", "sess-b", ts(11), OPUS, input_tokens=1000,
+                    output_tokens=100, query_source="away_summary")])
+        self.con.commit()
+        side = bd.side_requests(self.con)
+        one = pricing.cost_at(pricing.resolve(OPUS, ts(11)), 1000, 100)
+        self.assertAlmostEqual(side["plugin"], one, places=4)
+        self.assertAlmostEqual(side["side"], one, places=4)
+        # Neither drew a point on the context series: not the conversation.
+        _, _, ctx = bd.cache_scan(self.con)
+        self.assertEqual(len(ctx["sess-b"]), 3)
+
+
+class OutDir(Fixture):
+    def test_out_writes_everything_somewhere_else(self):
+        out = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(out)
+        saved = report_index.REPORTS
+        report_index.REPORTS = os.path.join(self.tmp, "reports")
+        try:
+            res = bd.build(self.con, check_receiver=False, out_dir=out,
+                           conversations_n=5, settings_paths=[])
+        finally:
+            report_index.REPORTS = saved
+        self.assertEqual(os.path.dirname(res["output"]), os.path.abspath(out))
+        for name in ("dashboard.html", "index.html", "conversations"):
+            self.assertTrue(os.path.exists(os.path.join(out, name)), name)
+        with open(os.path.join(out, "index.html"), encoding="utf-8") as f:
+            self.assertIn("href='dashboard.html'", f.read())
+        self.assertEqual(bd.parse_args(["--out", out]).out, out)
+
+
+class ManagedCostBasis(Fixture):
+    def test_managed_pricing_reaches_the_payload(self):
+        self.assertIsNone(Payload._payload(self)["managed_pricing"])
+        saved = dict(pricing.MANAGED_STATE)
+        pricing.MANAGED_STATE["multiplier"] = 0.9
+        pricing.MANAGED_STATE["paths"] = [os.path.join("x", "managed-settings.json")]
+        try:
+            p = Payload._payload(self)
+        finally:
+            pricing.MANAGED_STATE.update(saved)
+        self.assertEqual(p["managed_pricing"], ["managed-settings.json"])
+
+
+class V11PayloadRoundTrip(Fixture):
+    """Every new field survives compact() and decodes back to collect()'s."""
+
+    def setUp(self):
+        super().setUp()
+        db.insert_event(self.con, "sess-a", ts(5), "turn", "p1", value=4200)
+        db.insert_event(self.con, "sess-b", ts(11), "refusal", "p3")
+        db.insert_requests_jsonl(self.con, [
+            request("rt1", "p3", "sess-b", ts(11), SONNET, output_tokens=5,
+                    requested_model="claude-opus-5", thinking_ms=700,
+                    skill="dataviz")])
+        db.set_session_fields(self.con, "sess-b", derived_via="compact",
+                              parent_session_id="sess-a")
+        self.con.commit()
+
+    def test_round_trip(self):
+        p = Payload._payload(self)
+        _, rows, _ = self.collect()
+        S, C, n = p["strings"], p["cols"], p["n_rows"]
+        by_ts = {r["ts"]: r for r in rows}
+        dec = {k: pairs(C[k] or (), n) for k in bd.PAIR_COLUMNS}
+        for i in range(n):
+            r = by_ts[C["ts"][i]]
+            self.assertEqual(dec["turn_ms"][i], r["turn_ms"])
+            self.assertEqual([[S[a], b] for a, b in (dec["fails"][i] or [])],
+                             r["fails"])
+            self.assertEqual(S[dec["pkind"][i]] if dec["pkind"][i] is not None
+                             else None, r["pkind"])
+            self.assertEqual([[S[a], b] for a, b in (dec["folded"][i] or [])],
+                             r["folded"])
+            self.assertEqual([[S[a], S[b], c] for a, b, c in
+                              (dec["attr"][i] or [])], r["attr"])
+            q = dec["rq"][i]
+            if r["rq"] is None:
+                self.assertIsNone(q)
+            else:
+                self.assertEqual(q[:3], [r["rq"]["think_ms"], r["rq"]["iter_n"],
+                                         r["rq"]["iter_max"]])
+                self.assertEqual([[S[a], S[b], c] for a, b, c in q[3]],
+                                 r["rq"]["sub"])
+        sc = p["sessions"]["cols"]
+        ids = [S[x] for x in sc["id"]]
+        i = ids.index("sess-b")
+        self.assertEqual(S[sc["via"][i]], "compact")
+        self.assertEqual(S[sc["parent"][i]], "sess-a")
+        # Empty on every session: one 0, not a row of nulls.
+        self.assertEqual(sc["prs"], 0)
+        self.assertEqual(sc["cli_cost"], 0)
 
 
 class ReceiverPort(unittest.TestCase):

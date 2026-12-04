@@ -1,7 +1,8 @@
 """OTLP HTTP receiver for Claude Code telemetry -> metrics.db.
 
-Listens on 127.0.0.1:4318 (OTLP/HTTP, JSON encoding). Claude Code is pointed
-here via OTEL_EXPORTER_OTLP_ENDPOINT with OTEL_EXPORTER_OTLP_PROTOCOL=http/json.
+Listens on 127.0.0.1:4318 (OTLP/HTTP, JSON or protobuf encoding). Claude Code
+is pointed here via OTEL_EXPORTER_OTLP_ENDPOINT; from CLI 2.1.323 its protocol
+defaults to http/protobuf (decoded by otlp_proto.py), and http/json still works.
 
 Also acts as the system's scheduler:
 - On startup and every RECONCILE_EVERY seconds: runs the JSONL reconciler
@@ -32,11 +33,15 @@ from logging.handlers import RotatingFileHandler
 import build_dashboard
 import db
 import jsonl_ingest
+import otlp_proto
 import pricing
 import sources
 
 HOST, PORT = "127.0.0.1", 4318
-REBUILD_CHECK = 60          # seconds between dirty-checks for dashboard rebuild
+# Seconds between dirty-checks for a dashboard rebuild. The env override
+# exists so a test can watch the exit-on-code-change path in a second, not a
+# minute.
+REBUILD_CHECK = int(os.environ.get("CLAUDE_LENS_REBUILD_CHECK") or 60)
 RECONCILE_EVERY = 3600  # seconds between JSONL reconciliation passes
                         # (hourly: file-edit stats only arrive via JSONL)
 
@@ -82,14 +87,21 @@ LOG_PATH = os.path.join(BASE, "receiver.log")
 # genuinely baffling way to lose work. So the files are fingerprinted at
 # startup, and once they change this process stops writing dashboard.html.
 #
-# It does not try to restart itself. Exiting and re-execing were both tried:
-# Windows Task Scheduler did not restart on a non-zero exit, and a re-exec
-# left nothing running at all, which is far worse than a stale page. So the
-# safe half is kept - a rebuild you just ran by hand is never overwritten by
-# older code - ingestion carries on, and the log says to restart.
+# By default it does not try to restart itself. Exiting and re-execing were
+# both tried: Windows Task Scheduler did not restart on a non-zero exit, and a
+# re-exec left nothing running at all, which is far worse than a stale page.
+# So the safe half is kept - a rebuild you just ran by hand is never
+# overwritten by older code - ingestion carries on, and the log says to
+# restart. A supervisor with a heartbeat trigger (one that starts the receiver
+# again whenever it is not running) changes that arithmetic, so
+# --exit-on-code-change opts in: the receiver finishes the batch in hand, closes
+# the database and exits with status 0, and the supervisor starts the new code.
+# Without a supervisor that flag would leave nothing running, which is why it
+# is off unless asked for.
 WATCHED_FILES = ("receiver.py", "build_dashboard.py", "template.html",
                  "jsonl_ingest.py", "sources.py", "db.py", "pricing.py",
-                 "report_index.py", "conversations.py", "pricing.local.json")
+                 "report_index.py", "conversations.py", "otlp_proto.py",
+                 "pricing.local.json")
 
 log = logging.getLogger("receiver")
 log.setLevel(logging.INFO)
@@ -235,45 +247,23 @@ def fill_nulls(con, table, key_col, key, values):
 # the basis in force when it arrived.
 #
 # `modelPricing` is a managed-scope key: Claude Code ignores it in user,
-# project and local settings. The user file is still checked, because someone
-# testing the setting locally would otherwise see "list" with no explanation -
-# but managed sources are what actually change the numbers.
+# project and local settings, so only managed files are read here (the list
+# is pricing.managed_settings_paths(), shared with the pricing table). A key
+# in a user file changes nothing about what the CLI reports, and calling the
+# rows "contracted" because of it would label list-price numbers wrongly.
 # ---------------------------------------------------------------------------
-MANAGED_DIRS = ("/Library/Application Support/ClaudeCode",   # macOS
-                "/etc/claude-code",                          # Linux and WSL
-                r"C:\Program Files\ClaudeCode")              # Windows
 SETTINGS_TTL = 300          # seconds between re-reads of the settings files
-
-
-def settings_paths():
-    """Every settings file that could carry `modelPricing`, in read order."""
-    # sources.primary_dir() rather than a fourth copy of these two lines: the
-    # copy that used to be here read CLAUDE_CONFIG_DIR without expanding it,
-    # so a value like "~/alt" sent the receiver looking in a directory
-    # literally named "~" while every other module found the real one.
-    paths = [os.path.join(sources.primary_dir(), "settings.json")]
-    for d in MANAGED_DIRS:
-        paths.append(os.path.join(d, "managed-settings.json"))
-        # Drop-ins let several teams own parts of one policy.
-        try:
-            names = sorted(os.listdir(os.path.join(d, "managed-settings.d")))
-        except OSError:
-            continue
-        paths += [os.path.join(d, "managed-settings.d", n)
-                  for n in names if n.endswith(".json")]
-    return paths
-
 
 _basis = {"at": 0.0, "value": "list"}
 
 
-def cost_basis(now=None):
-    """"contracted" when a settings file defines modelPricing, else "list"."""
+def cost_basis(now=None, paths=None):
+    """"contracted" when a managed settings file defines modelPricing."""
     now = time.time() if now is None else now
     if _basis["at"] and now - _basis["at"] < SETTINGS_TTL:
         return _basis["value"]
     value = "list"
-    for path in settings_paths():
+    for path in (pricing.managed_settings_paths() if paths is None else paths):
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
@@ -299,6 +289,8 @@ def attr_dict(attributes):
             out[a["key"]] = v["doubleValue"]
         elif "boolValue" in v:
             out[a["key"]] = v["boolValue"]
+        # arrayValue / kvlistValue / bytesValue are decoded by otlp_proto but
+        # nothing the receiver reads uses them, so they are left out.
     return out
 
 
@@ -354,6 +346,54 @@ def request_cost(attrs):
     return None if micros is None else as_int(micros) / 1_000_000.0
 
 
+# What the CLI writes in place of a value OTEL_LOG_TOOL_DETAILS is off for.
+# Only the prompt/response text placeholder has been seen on the wire
+# ("<REDACTED>", CLI 2.1.336); the others are the generic names the docs give
+# custom skills and MCP servers, so they are treated as "unknown" rather than
+# stored as if they named something.
+REDACTED_NAMES = frozenset({"<redacted>", "redacted", "custom_skill", "custom",
+                            "mcp", "mcp_tool", "custom_plugin", "plugin"})
+
+
+def named(attrs, *keys):
+    """First attribute among `keys` that names something, else None."""
+    for key in keys:
+        v = attrs.get(key)
+        if isinstance(v, str) and v and v.strip().lower() not in REDACTED_NAMES:
+            return v
+    return None
+
+
+def cache_split(attrs):
+    """(5m, 1h) cache-write tokens, each None when the CLI did not say.
+
+    api_request carries both from CLI 2.1.300. Older CLIs send neither, and
+    NULL (not 0) is what keeps a transcript's real split: the OTel upsert
+    COALESCEs these two columns, so a stored 0 would be a value to keep.
+    """
+    out = []
+    for key in ("cache_creation_5m_tokens", "cache_creation_1h_tokens"):
+        v = attrs.get(key)
+        out.append(None if v is None else as_int(v, None))
+    return tuple(out)
+
+
+def attribution(attrs):
+    """The v11 skill/plugin/mcp/agent columns an event may carry."""
+    return {
+        "skill": named(attrs, "skill.name", "skill_name"),
+        "plugin": named(attrs, "plugin.name"),
+        "mcp_server": named(attrs, "mcp_server.name", "mcp_server_name"),
+        "mcp_tool": named(attrs, "mcp_tool.name", "mcp_tool_name"),
+        # agent_id is the CLI's agentId - the same string as the subagent
+        # transcript's file name (agent-<agentId>.jsonl), verified against a
+        # real run - and absent on main-session events. agent.name, the
+        # type, is deliberately not used: see request_row.
+        "agent_name": attrs.get("agent_id") or None,
+        "parent_agent_id": attrs.get("parent_agent_id") or None,
+    }
+
+
 def request_row(attrs, rid, prompt_id, session_id, ts):
     """An api_requests row dict from a claude_code.api_request event.
 
@@ -365,6 +405,7 @@ def request_row(attrs, rid, prompt_id, session_id, ts):
     inp = as_int(attrs.get("input_tokens"))
     cread = as_int(attrs.get("cache_read_tokens"))
     ccreate = as_int(attrs.get("cache_creation_tokens"))
+    c5m, c1h = cache_split(attrs)
     return {
         "request_id": rid,
         "prompt_id": prompt_id,
@@ -377,13 +418,14 @@ def request_row(attrs, rid, prompt_id, session_id, ts):
         "output_tokens": as_int(attrs.get("output_tokens")),
         "cache_read_tokens": cread,
         "cache_create_tokens": ccreate,
-        # OTel does not break cache writes down by TTL; the transcript does.
-        # Left NULL rather than zeroed: the OTel upsert replaces every column,
-        # so writing 0 here erased a transcript's real 5m/1h split and billed
-        # the whole cache write at the 1h multiplier. db.REQUEST_SQL_OTEL
-        # COALESCEs these two, so NULL means "keep whatever is known".
-        "cache_5m_tokens": None,
-        "cache_1h_tokens": None,
+        # The split is sent from CLI 2.1.300; an older CLI sends neither and
+        # the transcript is then the only source. Absent stays NULL, never 0:
+        # the OTel upsert used to replace every column, and writing 0 erased
+        # a transcript's real split and billed the whole cache write at the
+        # 1h multiplier. db.REQUEST_SQL_OTEL COALESCEs these two, so NULL
+        # means "keep whatever is known".
+        "cache_5m_tokens": c5m,
+        "cache_1h_tokens": c1h,
         "cost_usd": request_cost(attrs),
         "duration_ms": attrs.get("duration_ms"),
         "query_source": attrs.get("query_source"),
@@ -391,13 +433,14 @@ def request_row(attrs, rid, prompt_id, session_id, ts):
         # column holds the CLI's agentId, which is what joins the agents
         # table. Writing the type here replaced the id on every live
         # machine and left the join matching nothing. The type is not
-        # lost - query_source carries it as `agent:builtin:<type>`.
-        "agent_name": None,
+        # lost - query_source carries it as `agent:builtin:<type>`. The id
+        # itself comes from attrs["agent_id"] (CLI 2.1.310+), below.
         "effort": attrs.get("effort"),
         "speed": request_speed(attrs),
         "context_tokens": inp + cread + ccreate,
         "cost_basis": cost_basis(),
         "error": None,
+        **attribution(attrs),
     }
 
 
@@ -427,12 +470,12 @@ def error_row(attrs, rid, prompt_id, session_id, ts):
         "cost_usd": 0.0,
         "duration_ms": attrs.get("duration_ms"),
         "query_source": attrs.get("query_source"),
-        "agent_name": None,       # the type, not an agentId - see request_row
         "effort": attrs.get("effort"),
         "speed": request_speed(attrs),
         "context_tokens": 0,
         "cost_basis": None,
         "error": text or "error",
+        **attribution(attrs),     # agent_name is the agentId - see request_row
     }
 
 
@@ -471,14 +514,152 @@ def prompt_kind(injected, command_name, command_source=None):
     return "other" if injected else "human"
 
 
-def handle_record(con, rec):
+EVENT_PREFIX = "claude_code."
+COWORK_SERVICE = "cowork"
+
+# Events Cowork sends under the same names with no prefix. Anything else from
+# a cowork resource is ignored rather than guessed at.
+COWORK_EVENTS = frozenset({"user_prompt", "api_request", "api_error",
+                           "tool_result", "tool_decision",
+                           "assistant_response"})
+
+
+def event_name(body, resource):
+    """The event's short name ("api_request"), or None if it is not ours.
+
+    Claude Code prefixes every event with `claude_code.`. Cowork sends the
+    same events bare, with resource service.name=cowork; that is the only
+    case an unprefixed name is accepted, so some other exporter's
+    `api_request` log can never land in the tables.
+    """
+    if body.startswith(EVENT_PREFIX):
+        return body[len(EVENT_PREFIX):]
+    if (resource or {}).get("service.name") == COWORK_SERVICE \
+            and body in COWORK_EVENTS:
+        return body
+    return None
+
+
+def note_session(con, session_id, attrs, resource, cowork):
+    """Surface and cloud ids the receiver learns from an event.
+
+    A session row is only touched when there is something to say about it:
+    creating empty rows for every session would be noise, and the transcript
+    ingest owns the rest of the columns (it COALESCEs, so ours survive).
+    """
+    if not session_id:
+        return
+    entry = attrs.get("app.entrypoint") or (resource or {}).get("app.entrypoint")
+    label = sources.COWORK_LABEL if cowork else None
+    if entry or label:
+        db.upsert_session(con, session_id, source_label=label,
+                          entrypoint=entry or None)
+    ccr = attrs.get("ccr.session.id") or (resource or {}).get("ccr.session.id")
+    if ccr:
+        db.set_session_fields(con, session_id, ccr_session_id=ccr)
+
+
+def short(value, limit=80):
+    """A short, single-line, ASCII-safe-enough string for an event detail."""
+    return " ".join(str(value).split())[:limit]
+
+
+def store_event(con, kind, session_id, ts, prompt_id, detail=None, value=None):
+    db.insert_event(con, session_id, ts, kind, prompt_id=prompt_id,
+                    detail=detail or None,
+                    value=None if value is None else as_int(value, None))
+
+
+def hook_failed(attrs):
+    return as_int(attrs.get("num_blocking")) > 0 \
+        or as_int(attrs.get("num_non_blocking_error")) > 0
+
+
+def handle_other_event(con, name, attrs, session_id, prompt_id, ts):
+    """The newer events, stored as session_events (no tables invented).
+
+    Nothing here stores prompt, response or error *text*: those are gated by
+    OTEL_LOG_* and are not ours to keep. Counts, names and categories only.
+    """
+    if name == "api_refusal":
+        store_event(con, "refusal", session_id, ts, prompt_id,
+                    short(attrs.get("category") or ""))
+    elif name == "api_retries_exhausted":
+        store_event(con, "retries_exhausted", session_id, ts, prompt_id,
+                    short(attrs.get("status_code") or attrs.get("error_type")
+                          or attrs.get("error") or ""),
+                    attrs.get("total_attempts"))
+    elif name == "compaction":
+        # A distinct kind from the transcript's "compact": the dashboard
+        # counts "compact" (build_dashboard.MISS_EVENT_KINDS), so writing the
+        # same kind from both sources would count each compaction twice - the
+        # two rows differ in detail and value, so the unique index would not
+        # merge them. Live-only compactions therefore show up on the page once
+        # the transcript is read, as before; this row carries what only the
+        # CLI says (trigger, success, post size).
+        ok = str(attrs.get("success", "true")).lower() != "false"
+        detail = "%s %s" % (short(attrs.get("trigger") or "?", 20),
+                            "ok" if ok else "failed")
+        if attrs.get("post_tokens") is not None:
+            detail += " post=%d" % as_int(attrs.get("post_tokens"))
+        store_event(con, "compaction", session_id, ts, prompt_id, detail,
+                    attrs.get("pre_tokens"))
+    elif name == "skill_activated":
+        skill = attrs.get("skill.name") or attrs.get("name") or "?"
+        store_event(con, "skill", session_id, ts, prompt_id,
+                    "%s:%s" % (short(skill, 60),
+                               short(attrs.get("invocation_trigger") or "?", 20)))
+    elif name == "hook_execution_complete":
+        # One per tool call when hooks are configured, so only failures are
+        # kept. num_blocking is a hook that stopped the action; a
+        # non-blocking error is one that failed without stopping it.
+        if hook_failed(attrs):
+            store_event(con, "hook_error", session_id, ts, prompt_id,
+                        "%s blocking=%d error=%d" % (
+                            short(attrs.get("hook_name") or "?", 60),
+                            as_int(attrs.get("num_blocking")),
+                            as_int(attrs.get("num_non_blocking_error"))),
+                        attrs.get("total_duration_ms"))
+    elif name == "retention_sweep":
+        detail = "period=%s" % short(attrs.get("period_days") or "?", 10)
+        for key in ("result", "skip_reason"):
+            if attrs.get(key):
+                detail += " %s=%s" % (key, short(attrs[key], 30))
+        store_event(con, "retention_sweep", session_id, ts, prompt_id, detail,
+                    attrs.get("transcripts_deleted"))
+    elif name == "subagent_completed":
+        agent_id = attrs.get("agent_id")
+        if not agent_id:
+            return
+        # ts stays None on purpose: this event fires at completion, and an
+        # agents row keeps its first non-NULL ts, so stamping it here would
+        # pin the *end* time before the transcript supplies the launch time.
+        db.upsert_agent(con, agent_id, session_id=session_id,
+                        prompt_id=prompt_id,
+                        subagent_type=attrs.get("agent_type"),
+                        resolved_model=attrs.get("final_model"),
+                        requested_model=attrs.get("requested_model"),
+                        duration_ms=attrs.get("duration_ms"),
+                        tool_uses=attrs.get("total_tool_uses"),
+                        total_tokens=attrs.get("total_tokens"),
+                        source="otel")
+    # anything else (hook_registered, plugin_loaded, ...) is accepted and ignored
+
+
+def handle_record(con, rec, resource=None):
+    """One OTLP log record. `resource` is its resource's attribute dict."""
     body = (rec.get("body") or {}).get("stringValue", "")
     attrs = attr_dict(rec.get("attributes"))
+    name = event_name(body, resource)
+    if name is None:
+        return
+    cowork = body == name         # unprefixed: only event_name() allows that
     ts = attrs.get("event.timestamp")
     session_id = attrs.get("session.id")
     prompt_id = attrs.get("prompt.id")
+    note_session(con, session_id, attrs, resource, cowork)
 
-    if body == "claude_code.user_prompt":
+    if name == "user_prompt":
         if not prompt_id:
             return
         text = attrs.get("prompt", "")
@@ -492,31 +673,37 @@ def handle_record(con, rec):
         fill_nulls(con, "prompts", "prompt_id", prompt_id,
                    {"kind": prompt_kind(injected, attrs.get("command_name"),
                                         attrs.get("command_source"))})
-    elif body == "claude_code.api_request":
+    elif name == "api_request":
         rid = request_key(attrs)
         if not rid:
             return
         db.upsert_request(con, request_row(attrs, rid, prompt_id, session_id,
                                            ts), "otel")
-    elif body == "claude_code.api_error":
+    elif name == "api_error":
         rid = request_key(attrs)
         if not rid:
             return          # nothing to key on; the count is not worth a
                             # row that can never be joined or deduplicated
         record_api_error(con, error_row(attrs, rid, prompt_id, session_id, ts))
-    elif body == "claude_code.tool_result":
+    elif name == "tool_result":
         tuid = attrs.get("tool_use_id")
         if not tuid:
             return
-        # agent_name stays None here too: tool_calls sets it on insert only,
-        # so an OTel row that arrived first would pin the type for good.
+        # agent_name is the agentId when the event carries one (subagent
+        # calls only). tool_calls fills it with COALESCE, so a transcript's
+        # value is never replaced. The OTel agent.name is the *type* and is
+        # not used - see request_row.
         db.insert_tool_call(con, tuid, prompt_id, session_id, ts,
-                            attrs.get("tool_name", "?"), None, "otel")
+                            attrs.get("tool_name", "?"),
+                            attrs.get("agent_id") or None, "otel",
+                            request_id=attrs.get("request_id") or None)
         success = attrs.get("success")
         is_error = None
         if success is not None:
             # Documented as the string "true"/"false"; tolerate a real bool.
             is_error = 0 if str(success).lower() == "true" else 1
+        # request_id (CLI 2.1.310+) is the request that asked for the call;
+        # it is stored by insert_tool_call above.
         fill_nulls(con, "tool_calls", "tool_use_id", tuid, {
             "input_bytes": attrs.get("tool_input_size_bytes"),
             "result_bytes": attrs.get("tool_result_size_bytes"),
@@ -524,7 +711,9 @@ def handle_record(con, rec):
             "is_error": is_error,
             "error_type": attrs.get("error_type"),
         })
-    # other event types (assistant_response, tool_decision, ...) are ignored
+    elif not cowork:
+        handle_other_event(con, name, attrs, session_id, prompt_id, ts)
+    # assistant_response, tool_decision, ... are ignored
 
 
 # Real OTel batches from a single Claude Code process are kilobytes; this is
@@ -534,6 +723,26 @@ def handle_record(con, rec):
 # neither a huge declared length nor a small body that expands hugely can
 # pin memory or a thread.
 MAX_BODY_BYTES = 32 * 1024 * 1024
+
+
+PROTOBUF = "application/x-protobuf"
+CONTENT_TYPES = ("application/json", PROTOBUF)
+
+# 415s used to be invisible: a CLI that defaulted to protobuf was refused at
+# WARNING and the log was the only evidence. The first refusal per content
+# type is an ERROR now (so it stands out among warnings and survives log
+# rotation better than a stream of identical lines), and every one is counted.
+_reject_lock = threading.Lock()
+rejected_types = {}         # media type -> number of 415s since startup
+
+
+def note_rejected_content_type(path, media_type, raw):
+    with _reject_lock:
+        n = rejected_types[media_type] = rejected_types.get(media_type, 0) + 1
+    if n == 1:
+        log.error("rejected POST %s with content type %r (415): this receiver "
+                  "accepts %s; the sender's telemetry is being dropped", path,
+                  raw, " and ".join(CONTENT_TYPES))
 
 
 def _content_media_type(headers):
@@ -625,17 +834,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(403)
                 self.end_headers()
                 return
-            # The exporter always sends "application/json" (Claude Code speaks
-            # OTLP/HTTP JSON encoding only), sometimes with a charset
-            # parameter - hence comparing the media type rather than the raw
-            # header. A cross-origin fetch() restricted to CORS "simple"
-            # content types (text/plain, form types) to dodge a preflight
-            # cannot produce this value, so requiring it closes that route
+            # Claude Code speaks OTLP/HTTP in JSON ("application/json") or,
+            # from CLI 2.1.323, protobuf ("application/x-protobuf", now the
+            # default), sometimes with a charset parameter - hence comparing
+            # the media type rather than the raw header. Neither is a CORS
+            # "simple" content type (those are text/plain and the form
+            # types), so a cross-origin fetch() trying to dodge a preflight
+            # cannot produce either value: requiring one closes that route
             # even for a request that somehow carries no Origin.
-            if _content_media_type(self.headers) != "application/json":
-                log.warning("rejected POST %s with content type %r (OTLP/HTTP "
-                            "JSON is application/json)", self.path,
-                            self.headers.get("Content-Type"))
+            ctype = _content_media_type(self.headers)
+            if ctype not in CONTENT_TYPES:
+                note_rejected_content_type(self.path, ctype,
+                                           self.headers.get("Content-Type"))
                 self.send_response(415)
                 self.end_headers()
                 return
@@ -665,15 +875,28 @@ class Handler(BaseHTTPRequestHandler):
                 # happily expand a small request into as much memory as the
                 # payload was crafted to demand.
                 dobj = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                body = dobj.decompress(body, MAX_BODY_BYTES)
+                try:
+                    body = dobj.decompress(body, MAX_BODY_BYTES)
+                except zlib.error as exc:
+                    return self.bad_request("bad gzip body (%s)" % exc)
                 if dobj.unconsumed_tail:
                     log.warning("rejected POST %s: gzip body expands past "
                                 "the %d byte cap", self.path, MAX_BODY_BYTES)
                     self.send_response(413)
                     self.end_headers()
                     return
-            if self.path.rstrip("/") == "/v1/logs":
-                payload = json.loads(body)
+            path = self.path.rstrip("/")
+            is_proto = ctype == PROTOBUF
+            if path == "/v1/logs":
+                try:
+                    payload = (otlp_proto.decode_export_logs(body) if is_proto
+                               else json.loads(body))
+                except (ValueError, RecursionError) as exc:
+                    # ProtoError and JSONDecodeError are both ValueErrors.
+                    return self.bad_request("unreadable %s body (%s)" % (
+                        "protobuf" if is_proto else "JSON", exc))
+                if not isinstance(payload, dict):
+                    return self.bad_request("body is not an OTLP object")
                 with _db_lock:
                     # _con is shared by every handler thread, so a batch that
                     # dies half way must not leave its transaction open: other
@@ -682,17 +905,32 @@ class Handler(BaseHTTPRequestHandler):
                     # whose sender was already told 500.
                     try:
                         for rl in payload.get("resourceLogs", []):
+                            resource = attr_dict(
+                                (rl.get("resource") or {}).get("attributes"))
                             for sl in rl.get("scopeLogs", []):
                                 for rec in sl.get("logRecords", []):
-                                    handle_record(_con, rec)
+                                    handle_record(_con, rec, resource)
                         _con.commit()
                     except BaseException:
                         _con.rollback()
                         raise
+            elif path == "/v1/metrics" and is_proto:
+                # Metrics are not collected, but a truncated body is still a
+                # bad request, not a silent success.
+                try:
+                    otlp_proto.validate_metrics(body)
+                except ValueError as exc:
+                    return self.bad_request("unreadable protobuf body (%s)" % exc)
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b"{}")
+            if is_proto:
+                # An empty ExportLogsServiceResponse is zero bytes.
+                self.send_header("Content-Type", PROTOBUF)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{}")
         except Exception:
             log.exception("failed to process %s", self.path)
             try:
@@ -700,6 +938,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
             except Exception:
                 pass
+
+    def bad_request(self, why):
+        """400, logged: a malformed body is a sender bug worth seeing."""
+        log.warning("rejected POST %s: %s", self.path, why)
+        self.send_response(400)
+        self.end_headers()
 
     def log_message(self, *args):
         pass
@@ -829,13 +1073,17 @@ def build_kwargs(db_path=None):
     return out
 
 
-def maintenance_loop(db_path=None):
+def maintenance_loop(db_path=None, exit_on_change=None):
     """Reconcile hourly; rebuild the dashboard when the data actually changed.
 
     The rebuild runs on its own connection, outside `_db_lock`. Reading and
     rendering takes seconds, and holding the lock across it would make live
     telemetry wait on a page nobody is looking at yet; WAL lets a reader run
     beside the writer, and the read is of committed rows either way.
+
+    `exit_on_change`, when given, is called once, the first time the code on
+    disk differs from what this process loaded (--exit-on-code-change); the
+    loop then ends instead of carrying on with stale code.
     """
     db_path = db_path or resolve_db()
     kwargs = build_kwargs(db_path)
@@ -844,6 +1092,11 @@ def maintenance_loop(db_path=None):
     build_con = None
     while True:
         stale = code_is_stale()
+        if stale and exit_on_change is not None:
+            log.error("code changed on disk; exiting (status 0) so the "
+                      "supervisor can start the new version")
+            exit_on_change()
+            return
         now = time.time()
         if now - last_reconcile >= RECONCILE_EVERY:
             # Stamped before the attempt, not after it succeeds: a reconcile
@@ -882,6 +1135,12 @@ def parse_args(argv=None):
     ap.add_argument("--db", metavar="PATH", default=None,
                     help="metrics database to write (default: $CLAUDE_LENS_DB, "
                          "the \"db\" key in sources.json, then metrics.db)")
+    ap.add_argument("--exit-on-code-change", action="store_true",
+                    help="exit with status 0 once the receiver's own code "
+                         "changes on disk, so a supervisor that restarts it "
+                         "(a heartbeat task, systemd, launchd) picks up the "
+                         "new version; without one nothing would be left "
+                         "running, so this is off by default")
     ap.add_argument("--port", type=int, default=PORT, metavar="N",
                     help=f"port to listen on for OTLP/HTTP (default {PORT}); "
                          "binding it is also what keeps one receiver running")
@@ -916,10 +1175,24 @@ def main(argv=None):
         path = resolve_db(args.db)
         _con = db.connect(path, cross_thread=True)
         server = Server((HOST, args.port), Handler)  # fails if already running
-        threading.Thread(target=maintenance_loop, args=(path,),
+        stop = None
+        if args.exit_on_code_change:
+            def stop():
+                # Waiting for _db_lock lets a batch in hand commit before the
+                # listener closes; shutdown() has to come from a thread other
+                # than the one in serve_forever(), which this is.
+                with _db_lock:
+                    pass
+                server.shutdown()
+        threading.Thread(target=maintenance_loop, args=(path, stop),
                          daemon=True).start()
         log.info("receiver listening on %s:%s (db %s)", HOST, args.port, path)
         server.serve_forever()
+        # Only reached after shutdown(): close cleanly, exit status 0.
+        server.server_close()
+        with _db_lock:
+            _con.close()
+        log.info("receiver stopped after a code change")
     except Exception:
         log.exception("receiver failed to start or crashed")
         raise SystemExit(1)

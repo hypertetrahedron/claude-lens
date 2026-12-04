@@ -452,7 +452,64 @@ def _document(title, sub, meta, body, fingerprint=None):
         f'<div class="meta">{meta}</div>{body}</div></body></html>')
 
 
-def _fingerprint(row):
+def _session_info(con):
+    """session_id -> what a page's header says about the session it is from.
+
+    {"name", "parent", "parent_name", "via", "prs": [(url, label)]}. The name
+    follows build_dashboard.session_name() - the user's /rename, then the
+    Desktop title, then the CLI's generated one - restated here because that
+    module imports this one. Only http(s) PR URLs are kept: they become
+    links, and a page with no JavaScript should not gain a javascript: href.
+    """
+    info = {}
+    names = {}
+    for sid, custom, title, ai, parent, via in con.execute(
+            "SELECT session_id, custom_title, title, ai_title, "
+            "parent_session_id, derived_via FROM sessions"):
+        names[sid] = custom or title or ai or None
+        info[sid] = {"name": names[sid], "parent": parent, "via": via,
+                     "parent_name": None, "prs": []}
+    for d in info.values():
+        if d["parent"]:
+            d["parent_name"] = names.get(d["parent"])
+    for sid, url, number, repo in con.execute(
+            "SELECT session_id, url, number, repo FROM pr_links "
+            "ORDER BY session_id, ts, url"):
+        if sid not in info or not url:
+            continue
+        if not str(url).lower().startswith(("https://", "http://")):
+            continue
+        label = (f"{repo}#{number}" if repo and number is not None
+                 else f"#{number}" if number is not None else str(url))
+        info[sid]["prs"].append((str(url), label))
+    return info
+
+
+VIA_WORDS = {"fork": "forked from", "compact": "continued from",
+             "resume": "resumed from", "continue": "continued from"}
+
+
+def _session_sub(s):
+    """Header fragments for a session: its name, lineage and PR links.
+
+    Everything is escaped; the URLs are already limited to http(s)."""
+    if not s:
+        return ""
+    bits = []
+    if s.get("name"):
+        bits.append(f"session <b>{esc(s['name'])}</b>")
+    if s.get("parent"):
+        bits.append(f"{esc(VIA_WORDS.get(s.get('via'), 'derived from'))} "
+                    f"{esc(s.get('parent_name') or s['parent'][:8])}")
+    if s.get("prs"):
+        links = ", ".join(
+            f"<a href='{esc(url)}' rel='noopener noreferrer'>{esc(label)}</a>"
+            for url, label in s["prs"])
+        bits.append(f"PR {links}")
+    return "".join(f" &middot; {b}" for b in bits)
+
+
+def _fingerprint(row, session=None):
     """A short hash of every figure a page's header shows for `row`.
 
     A page is otherwise only as fresh as its transcript's mtime, and none of
@@ -463,7 +520,8 @@ def _fingerprint(row):
     """
     parts = [RENDER_VERSION] + [row.get(k) for k in (
         "id", "ts", "project", "text", "cost", "est", "api_calls", "out",
-        "inp", "tools", "agents", "files", "ladd", "lrem", "models")]
+        "inp", "tools", "agents", "files", "ladd", "lrem", "models")] + [
+        session]
     blob = json.dumps(parts, sort_keys=True, default=str)
     return hashlib.sha1(blob.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
@@ -533,6 +591,7 @@ def write_pages(con, out_dir, rows, limit=300, redact=False):
 
     transcripts = dict(con.execute(
         "SELECT session_id, transcript_path FROM sessions"))
+    sessions = _session_info(con)
 
     # Which pages actually need rendering. Doing this before any of the
     # queries below is what keeps a once-a-minute rebuild cheap: a session
@@ -547,7 +606,7 @@ def write_pages(con, out_dir, rows, limit=300, redact=False):
         href = "conversations/" + os.path.basename(page_path)
         r["conv"] = href
         listed.append((r, href))
-        fp = _fingerprint(r)
+        fp = _fingerprint(r, sessions.get(r["session"]))
         if not _page_is_current(page_path, path,
                                 os.path.join(os.path.dirname(path),
                                              r["session"]), fp):
@@ -580,7 +639,8 @@ def write_pages(con, out_dir, rows, limit=300, redact=False):
             base_dir = os.path.dirname(path)
             for r, page_path, fp in wanted:
                 _write_one(page_path, r, picked.get(r["id"]) or [], costs,
-                           agent_map, base_dir, fp)
+                           agent_map, base_dir, fp,
+                           sessions.get(r["session"]))
                 result["written"] += 1
 
     _write_index(folder, listed)
@@ -677,7 +737,7 @@ def atomic_write(path, text):
 
 
 def _write_one(page_path, row, entries, costs, agents, base_dir,
-               fingerprint=None):
+               fingerprint=None, session=None):
     page = Page()
     _render_entries(page, entries, costs, agents, base_dir, row["session"])
     if not entries:
@@ -697,7 +757,8 @@ def _write_one(page_path, row, entries, costs, agents, base_dir,
             ("files", f"{row.get('files', 0):,}"),
             ("lines", f"+{row.get('ladd', 0):,} -{row.get('lrem', 0):,}"),
         ))
-    sub = (f"{esc(_short_ts(row.get('ts')))} &middot; {esc(row.get('project'))} "
+    sub = (f"{esc(_short_ts(row.get('ts')))} &middot; {esc(row.get('project'))}"
+           f"{_session_sub(session)} "
            "&middot; <a href='index.html'>all conversations</a> &middot; "
            "<a href='../dashboard.html'>dashboard</a>")
     doc = _document(title, sub, meta, page.html(), fingerprint)

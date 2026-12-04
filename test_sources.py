@@ -1087,6 +1087,24 @@ class TemplateWiring(unittest.TestCase):
         self.assertIn('state.kind + "|" + tzLocal', self.html)
         self.assertIn('const sk = state.kind + "|" + tzLocal;', self.html)
 
+    def test_a_long_timeline_scrolls_and_its_tool_lane_reports_calls(self):
+        """Past twelve hours of drawn time the timeline scrolls sideways.
+
+        The width comes from timelineWidth(), the drawing goes into a
+        .tl-scroll at its own pixel width (an inline style, which is what
+        beats .ctx-svg's width:100%), and the y axis is pinned in a gutter.
+        Pointing at a bar in the tool lane reports that request's calls by
+        name, from the `tl` breakdown rehydrateCtx() decodes.
+        """
+        self.assertIn("const TL_VIEW_S = 12 * 3600;", self.html)
+        self.assertIn("timelineWidth(points, spans, w, state.ctxAxis)", self.html)
+        self.assertIn('el("div", "tl-scroll")', self.html)
+        self.assertIn('svg.style.width = fullW + "px";', self.html)
+        self.assertIn(".tl-scroll { overflow-x: auto;", self.html)
+        self.assertIn('querySelectorAll(".y-gutter, .lane-label")', self.html)
+        self.assertIn("for (const p of sp.tl || [])", self.html)
+        self.assertIn("if (idx.length) { showTools(idx); return; }", self.html)
+
     def test_the_timeline_svg_is_not_announced_as_one_flat_image(self):
         """role="img" flattens the subtree, hiding its own focusable children.
 
@@ -1334,8 +1352,12 @@ class TemplateWiring(unittest.TestCase):
         self.assertIn('const scroller = plot.closest(".tbl-scroll");',
                       self.html)
         self.assertIn("const w = Math.min(plot.clientWidth,", self.html)
-        self.assertIn("sessionTimelineSvg(points, spans, s.id, w, "
-                      "state.ctxAxis, readout)", self.html)
+        # The visible width goes through timelineWidth(), which returns it
+        # unchanged up to twelve hours of drawn time and wider past that.
+        self.assertIn("const fullW = timelineWidth(points, spans, w, "
+                      "state.ctxAxis);", self.html)
+        self.assertIn("sessionTimelineSvg(points, spans, s.id, fullW, "
+                      "state.ctxAxis,", self.html)
         # the readout and the legend are capped to the same width, or they
         # wrap against the table and run off the right of the card
         self.assertIn('plot.style.maxWidth = w + "px";', self.html)
@@ -1593,7 +1615,7 @@ class TemplateWiring(unittest.TestCase):
             'skills:{ title: "Skill invocations (top 12)", draw: drawSkills }',
             self.html)
         self.assertIn("function drawSkills(wrap, rs)", self.html)
-        self.assertIn("function drawNamedBars(wrap, totals, fmt, empty, whole)",
+        self.assertIn("function drawNamedBars(wrap, totals, fmt, empty, whole,",
                       self.html)
 
     def test_skills_reach_the_row_and_the_detail_panel(self):
@@ -1947,6 +1969,72 @@ class TemplateWiring(unittest.TestCase):
         i = self.html.index('plot.style.maxWidth = "";')
         j = self.html.index("plot.clientWidth", i)
         self.assertLess(i, j)
+
+    # ---- schema v11 fields ----------------------------------------------
+    def test_pair_columns_are_spread_back_over_the_rows(self):
+        """build_dashboard.PAIR_COLUMNS travel as [index, value] pairs."""
+        import build_dashboard
+        self.assertIn("const pairMap = (col) =>", self.html)
+        for k in build_dashboard.PAIR_COLUMNS:
+            self.assertIn(f"pairMap(C.{k})", self.html, k)
+        # sessions: a column with nothing in it arrives as 0
+        self.assertIn("C[k] === 0 ? null : C[k][i]", self.html)
+        for k in build_dashboard.SESSION_STR_COLS:
+            self.assertRegex(self.html,
+                             r'sessions: \[[^\]]*"%s"' % re.escape(k), k)
+
+    def test_attribution_chart_is_offered_and_honest_about_coverage(self):
+        self.assertIn('<option value="attr">', self.html)
+        self.assertIn("attr:  { title:", self.html)
+        self.assertIn("draw: drawAttr", self.html)
+        self.assertIn("The rest ran under none", self.html)
+
+    def test_shape_change_is_a_named_cause_with_its_own_colour(self):
+        self.assertIn('["shape_change", "request shape changed", 6]', self.html)
+        self.assertIn(".c-6 { fill: var(--series-6); }", self.html)
+        # one per theme block: light, dark by media query, dark by toggle
+        self.assertEqual(self.html.count("--series-6:"), 3)
+
+    def test_turn_failures_reach_the_errors_tile(self):
+        i = self.html.index("function renderErrorsTile(rs)")
+        body = self.html[i:self.html.index("\n}\n", i)]
+        self.assertIn("r.fails", body)
+        self.assertIn("FAIL_LABEL", body)
+
+    def test_account_filter_is_wired_like_the_others(self):
+        self.assertIn('id="f-account"', self.html)
+        self.assertIn("account: state.account,", self.html)
+        self.assertIn('state.account === "all" &&', self.html)
+        self.assertIn('state.account = "all";', self.html)
+        self.assertIn("state.q, state.account,", self.html)
+        self.assertIn("acctOf(r) === state.account", self.html)
+        self.assertIn("s.account === state.account", self.html)
+
+    def test_models_are_named_with_their_retirement(self):
+        self.assertIn("const MODEL_STATUS = DATA.model_status || {};", self.html)
+        self.assertIn("function modelPill(m, title)", self.html)
+        self.assertIn("modelNote(o.value)", self.html)
+        # the retired styling must outrank .pill and .dot on specificity
+        self.assertIn(".pill.m-retired .dot {", self.html)
+        self.assertNotIn('pill.append(el("span", "dot"), document.createTextNode'
+                         '(shortModel(m.model)))', self.html)
+
+    def test_pr_links_cannot_open_a_script_or_the_opener(self):
+        i = self.html.index('row.append(el("th", null, "Pull requests")')
+        block = self.html[i - 700:i]
+        self.assertIn('a.rel = "noopener noreferrer"', block)
+        self.assertIn("a.href = url", block)
+
+    def test_harness_turns_are_labelled_and_cost_basis_reads_managed(self):
+        self.assertIn("if (r.pkind) txt.prepend(pkindPill(r.pkind));", self.html)
+        self.assertIn("DATA.managed_pricing", self.html)
+        self.assertIn('"Claude Code $"', self.html)
+        # cost-state is a floor, and partly a guess when the CLI could not
+        # price a model: never shown as a plain measurement.
+        self.assertIn('const fmtCli = (s) => "≥" + fmtCost(s.cli_cost, '
+                      '!!s.cli_part);', self.html)
+        self.assertIn('"at least " +', self.html)
+        self.assertIn("if (s.ws_gap) addRow(", self.html)
 
 
 class SshConfig(unittest.TestCase):

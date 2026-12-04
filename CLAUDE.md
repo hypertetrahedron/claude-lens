@@ -22,12 +22,14 @@ python test_pricing.py          # rates, cache multipliers, fast mode, retiremen
 python test_receiver.py         # OTel attributes, dirty fingerprint, SessionEnd hook
 python test_ingest.py           # transcript parsing, schema v8, --db
 python test_build.py            # payload contract, cache misses, blocks, pages
+python test_install.py          # settings.json merge, hook dispatch, service XML
 python jsonl_ingest.py          # ingest every configured source
 python jsonl_ingest.py --db PATH          # ... into a database elsewhere
 python build_dashboard.py       # rebuild dashboard.html + index.html
 python build_dashboard.py --conversations 0   # ... without the per-prompt pages
 python digest.py                # weekly report into reports/
 python jsonl_ingest.py --remote-status    # why a remote host is quiet
+python install.py hook install --dry-run  # hooks / otel / service installers
 ```
 
 ## The receiver will overwrite your work
@@ -40,7 +42,16 @@ started with, which looks like your change did nothing.
 It now detects this and stops rebuilding (logging that it needs a restart),
 and `build_dashboard.py` prints a note when it sees the receiver listening.
 Neither is a substitute for restarting it. On this machine that is the
-`ClaudeMetricsReceiver` scheduled task.
+`ClaudeLensReceiver` scheduled task, installed by `install.py service
+install`: it runs with `--exit-on-code-change` under a one-minute heartbeat
+trigger, so it restarts itself within about a minute of an edit. Wait for
+that (or `schtasks /Run /TN ClaudeLensReceiver`) before trusting a rebuild.
+
+Testing the receiver end to end: a scratch receiver started with `--db` still
+writes the repo's `receiver.log` and rebuilds the repo's `dashboard.html`
+(only the database moves), and `~/.claude/settings.json`'s `env` overrides a
+process environment, so point a test `claude -p` at it with
+`--settings '{"env": {...}}'`.
 
 ## Storage rules
 

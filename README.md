@@ -297,6 +297,57 @@ versions dropped. On the machine this was developed against, one older remote
 went from 209 recorded API requests to 1,201, and from 25K output tokens to
 917K.
 
+## What newer transcripts add (CLI up to 2.1.334, schema v11)
+
+Recent CLIs write far more into a transcript than prompts and responses.
+Read against 414 real transcripts from CLI 2.1.209 to 2.1.334:
+
+- **Prompts typed into a plugin's window are yours.** A plugin that submits
+  what a person typed writes `origin: {"kind": "plugin", "asUser": true}`.
+  Those were read as harness turns and folded into the prompt before them -
+  560 typed prompts on the machine this was developed against. A plugin turn
+  without `asUser` is still a harness turn.
+- **Worktrees belong to their repository.** A session in
+  `<repo>/.claude/worktrees/<name>` is filed under the repository's project,
+  not one project per worktree. A project folder name Claude Code truncated
+  (over 200 characters, with a hash appended) or pinned with
+  `CLAUDE_CODE_PROJECT_DIR_NAME` is replaced by one derived from the session's
+  recorded working directory, encoded the way the CLI encodes it.
+- **Claude Code's own session total.** The `cost-state` record is the CLI's
+  running total for the session, by model, subagents included and carried
+  across resumes. It is kept in `cli_cost` exactly as written and shown beside
+  the estimate. It is a *lower bound*: a run that exits without writing one is
+  missing from every later total. For a model the CLI cannot price (a gateway
+  model) its figure is the CLI's own fallback estimate, and it says so
+  (`hasUnknownModelCost`).
+- **Titles, owners, pull requests, lineage.** `/rename` titles and the CLI's
+  generated ones; the account and organization a session ran under; pull
+  requests a session linked; and the session it was cleared, compacted, forked
+  or spawned from. A fork's copies of its parent's requests (they carry
+  `requestSessionId`) stay with the parent.
+- **Per request:** the model asked for beside the one that answered, the
+  advisor model, thinking time, the number of server-side iterations, real
+  web searches (apart from fetches, which are free), the skill, plugin or MCP
+  server and tool it ran under, a nested subagent's parent, and the CLI's hash
+  of the request's cacheable shape. Only the hash is kept from the request
+  records, never their contents. On real data a change of shape preceded 24
+  of the 25 cache misses that idle time does not explain.
+- **Per tool call:** the request that asked for it.
+- **Per turn:** wall-clock duration and the stop hooks' outcome. Turns fired by
+  a timer are kind `scheduled` or `loop`; a background session is marked as
+  one.
+- **Layouts the CLI documents but this machine had none of:** an
+  `<id>.orphaned-<ts>-<suffix>.jsonl` file takes its session from its entries
+  and never becomes the session's transcript, and a subagent file anywhere
+  under `subagents/` (including `subagents/workflows/<run>/`) gets its session
+  and agent id. Tested on synthetic files only.
+
+One thing a transcript cannot tell you: the WebSearch tool runs its own
+request (Haiku, `query_source` `web_search_tool`) and the transcript never
+records it - its tokens, its cost and its searches exist only in live
+telemetry and in the `cost-state` total. A session read only from its
+transcript under-counts WebSearch accordingly.
+
 ## What a prompt row actually says
 
 ### The text
@@ -530,6 +581,20 @@ can be read in one pass:
    area drawn straight across a gap ramps from the last request before a
    night to the first after it -- a climb of context that never happened.
 
+   **Past twelve hours the timeline scrolls.** Up to twelve hours of drawn
+   time the whole session fits the visible width, as before. Longer than
+   that, the drawing keeps the scale at which twelve hours fill the view and
+   grows wider, with a horizontal scrollbar under it; the y axis and lane
+   captions stay pinned at the left edge, and the readout and legend stay
+   put. "Drawn time" follows the axis: wall-clock time on **elapsed**, the
+   working time alone on **activity** (idle gutters are added at their fixed
+   width). So a session that worked nine hours across six days fits in
+   activity mode and scrolls in elapsed. The scroll position survives a
+   resize, an axis switch and the auto-refresh. The drawing is capped at
+   120,000 px; a session long enough to pass that (several weeks on the
+   elapsed axis) is drawn at a smaller scale rather than at twelve hours a
+   view.
+
 The lanes are separated by a gap and a hairline rather than butted together.
 It is a small distance on purpose: the cost bars used to stand on the context
 plot's own ceiling line, which saved a line and cost the reader the boundary,
@@ -559,7 +624,14 @@ pointer is in:
   snaps to the nearest request, and the strip gives that request's context,
   the three parts that make it up, its tool results, its model, and any cache
   miss, event or subagent running at that moment. Point at a subagent's own
-  bar and the strip reports that run instead.
+  bar and the strip reports that run instead. Point at a bar in the tool
+  lane and it reports the tool calls behind it: how many, how many failed,
+  their run time and result size, and the count per tool (`Bash 5`,
+  `Edit 2`, skills as `Skill:<name>`), with the window they were made in.
+  On a long session several requests' bars share a pixel column, and the
+  ones under the pointer are reported together. A stretch of the tool lane
+  with no bar under the pointer reports the nearest request, as the rest of
+  the bottom half does.
 - Point at neither and the strip gives the session: requests, turns,
   subagents, and which axis is in use.
 
@@ -642,20 +714,53 @@ request rather than the model, so `cost_at(long_prompt=True)` applies it:
 | | What it does | Applies to |
 |---|---|---|
 | Promotion (`INTRO_PRICES`) | A rate that expires on a date, applied only when the request's timestamp is before it | First-party only — a promotion on the Anthropic API says nothing about a marketplace's rate card. Empty today: Claude Sonnet 5's $2/$10 lived here until the September 2026 rise was cancelled and the rate became permanent |
-| Fast mode (`FAST_PRICES`) | 2x list for requests the transcript recorded as `usage.speed = "fast"` | Claude Opus 5.5 ($8/$40), Opus 5 and Opus 4.8, Anthropic provider only — fast mode is not offered on Bedrock, Vertex or Foundry |
+| Fast mode (`FAST_PRICES`) | 2x list for requests the transcript recorded as `usage.speed = "fast"` | Claude Fable 5.2 ($16/$80), Opus 5.5 ($8/$40) and Opus 5, Anthropic provider only — fast mode is not offered on Bedrock, Vertex or Foundry. Opus 4.8 keeps its entry for requests made before it lost fast mode on 2026-11-30 |
 | Data residency (`GEO_PREMIUM_MULT`) | 1.1x input and output when a request pinned inference to a geography (`usage.inference_geo = "us"`) | Models that support pinning — Opus 4.6 / Sonnet 4.6 and later, first-party only |
 | Long prompt (`LONG_PROMPT_MULT`) | 5x input and output when one request's whole prompt — uncached input plus cache reads plus cache writes — is over 100K tokens | Claude Haiku 5.5: $0.10/$0.50 up to 100K, $0.50/$2.50 beyond. Decided per request, so every query that sums requests before pricing them also groups by `LONG_PROMPT_SQL`; a hundred short prompts never add up to a long one |
-| Cache read (`CACHE_READ_MULT_BY_MODEL`) | A per-model multiple of the input rate, default 0.1 | Claude Fable 5.1 and Claude Mythos 5.1 read cache at **0.025x** — $0.25/MTok against a $10 input rate. On a cache-heavy agent, using 0.1x there overstates the bill fourfold. Claude Opus 5.5 reads at **0.05x** ($0.20 against $4) |
+| Cache read (`CACHE_READ_MULT_BY_MODEL`) | A per-model multiple of the input rate, default 0.1 | Claude Fable 5.1 / 5.2 and Claude Mythos 5.1 / 5.2 read cache at **0.025x** — $0.25/MTok against a $10 input rate, $0.20 against $8. On a cache-heavy agent, using 0.1x there overstates the bill fourfold. Claude Opus 5.5 and Sonnet 5.5 read at **0.05x** ($0.20 against $4, $0.10 against $2) |
 
 The cache multipliers apply to whichever input rate came out of the others,
 so a fast-mode cache read costs a tenth of the *fast* input rate, not of
 list, and a long Haiku 5.5 prompt's cache read a tenth of $0.50.
 
+**Web search is billed per search** on top of tokens: $10 per 1,000
+(`pricing.WEB_SEARCH_USD`). A transcript counts searches in
+`usage.server_tool_use.web_search_requests`, stored separately from web
+fetches (which carry no fee) since schema v11. Live rows already include the
+fee in the CLI's own `cost_usd`, so it is added to estimates only.
+
+**The table is checked against Claude Code's own arithmetic.** Transcripts
+written by recent CLIs end with a `cost-state` record: the CLI's measured
+session total, broken down by model with the token counts it was computed
+from. `test_pricing.CliCostAgreement` holds a few of those lines and requires
+this table to reproduce them to the cent. That is how two errors came to
+light: Sonnet 5.5's cache reads were billed at 0.1x instead of 0.05x, twice
+the real rate on most of what a session spends, and web searches were not
+billed at all. When a rate card changes, add a case there.
+
+**Managed `modelPricing` is read too.** When an organization sets its
+contracted rates in Claude Code's managed settings (see "List price or your
+price" below), the CLI bills at those rates, and estimates here use the same
+rows so a transcript-only row and a live row for the same work agree. A row is
+used exactly as written - no fast-mode, residency or long-prompt adjustment,
+which is the CLI's documented behaviour - and `multiplier` scales every model
+without a row. A row may name a model this table does not know, such as a
+gateway model, which is then priced instead of reported as unpriced. The
+`cacheWrite5m` / `cacheWrite1h` keys added in CLI 2.1.334 are honoured; its
+Haiku 5.5 `longPrompt` key is undocumented and ignored. Put
+`"ignore_managed_pricing": true` in `pricing.local.json` to estimate at list
+price regardless.
+
 Retired models keep their rates — old transcripts still need costing — and
 gain a retirement date in `pricing.RETIRED`, so a model whose line simply
 stops can be annotated rather than leaving a reader to wonder.
 `pricing.status(model)` answers `"active"` / `"retired"` / `"unknown"`, where
-`"unknown"` is the same set of ids that are reported as unpriced.
+`"unknown"` is the same set of ids that are reported as unpriced. A date in
+the future is an announced deprecation: the model stays `"active"` until that
+day (Claude Opus 4.5, retiring 2027-01-22), and `retired_on()` already returns
+the date. Claude Sonnet 4.5 retired from the Anthropic API on 2026-11-30 and
+is still served on Bedrock; the table holds one date per model, the
+first-party one.
 
 `pricing.tool_prompt_tokens(model)` holds Anthropic's published per-model size
 of the tool-use system prompt (286 tokens on Opus 5, 675 on Opus 4.7, 400 for
@@ -729,7 +834,11 @@ OpenTelemetry events live, re-runs the transcript reconciler hourly (heals any
 gaps — transcripts on disk are the safety net), and rebuilds `dashboard.html`
 within a minute of new data.
 
-1. Enable telemetry for all sessions — add to `~/.claude/settings.json`:
+1. Enable telemetry for all sessions: `python install.py otel install` merges
+   the block below into `~/.claude/settings.json` (add `--log-prompts` for
+   prompt text, `--port N` to move the endpoint, `--dry-run` to see the change
+   first). It never overwrites a key you set to another value unless you pass
+   `--force`, and it is safe to run twice. Or add it by hand:
 
 ```json
 "env": {
@@ -738,29 +847,45 @@ within a minute of new data.
   "OTEL_METRICS_EXPORTER": "none",
   "OTEL_EXPORTER_OTLP_PROTOCOL": "http/json",
   "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318",
+  "OTEL_LOG_TOOL_DETAILS": "1",
   "OTEL_LOG_USER_PROMPTS": "1"
 }
 ```
 
+   Telemetry variables are read from user settings only: Claude Code ignores
+   them in a project's or a local settings file.
+
    (Prompt text never leaves the machine — the receiver binds localhost only.
    Sessions started before enablement are still captured via transcripts.)
 
-2. Keep the receiver running at login:
-   - **Windows** — Task Scheduler: at-logon task running `pythonw receiver.py`
-     in this directory, no execution time limit, restart on failure.
-   - **Linux** — systemd user unit (`~/.config/systemd/user/claude-metrics.service`):
+   **Protocols.** The receiver accepts OTLP/HTTP in both encodings,
+   `http/protobuf` and `http/json`, on the same endpoint. That matters because
+   Claude Code's default changed to `http/protobuf` in CLI 2.1.323: a settings
+   block without the `OTEL_EXPORTER_OTLP_PROTOCOL` line used to be refused
+   with a 415 that nothing reported. Any other content type is still refused;
+   the first refusal per content type is logged as an ERROR, and
+   `python check_live.py` lists recent 415s and 400s from `receiver.log`.
 
-     ```ini
-     [Unit]
-     Description=Claude Code usage metrics receiver
-     [Service]
-     WorkingDirectory=%h/path/to/this/repo
-     ExecStart=/usr/bin/python3 receiver.py
-     Restart=on-failure
-     [Install]
-     WantedBy=default.target
-     ```
-     then `systemctl --user enable --now claude-metrics`.
+   **`OTEL_LOG_TOOL_DETAILS=1`** is worth adding. Without it Claude Code
+   redacts skill, plugin and MCP server names on every event (CLI 2.1.273+),
+   so the cost-by-skill breakdown can only be filled from transcripts.
+
+2. Keep the receiver running at login: `python install.py service install`.
+   - **Windows** — registers a Task Scheduler task (no administrator rights
+     needed) that starts at logon and has a one-minute heartbeat trigger, so a
+     receiver that died is back within a minute. It runs under
+     `conhost.exe --headless` rather than `pythonw`: no console window, and
+     output still goes somewhere.
+   - **Linux** — writes a systemd user unit
+     (`~/.config/systemd/user/claude-lens-receiver.service`, `Restart=always`)
+     and enables it.
+   - macOS is not automated; run `python receiver.py --exit-on-code-change`
+     under launchd yourself.
+
+   Both pass `--exit-on-code-change`, so editing the code restarts the
+   receiver instead of leaving the old version running (see "Keeping the
+   receiver current"). `--name`, `--port` and `--db` are passed through, and
+   `python install.py service uninstall` removes it.
 
    Only one receiver can run (port 4318 is the lock). `--port N` moves it and
    `--db PATH` chooses the database; `python receiver.py --help` lists both.
@@ -776,6 +901,14 @@ Every attribute below is read straight from Claude Code's documented
 | `claude_code.api_error` | an `api_requests` row with `error` set (`"<status_code>: <error>"`) and every token count zero, so failures are visible without inflating usage |
 | `claude_code.tool_result` | `input_bytes` (`tool_input_size_bytes`), `result_bytes` (`tool_result_size_bytes`), `duration_ms`, `is_error` (from `success`) and `error_type` |
 | `claude_code.user_prompt` | `prompts.kind` from `command_name` / `command_source`, so `/loop`, `/schedule` and other command dispatches are separable from typed prompts |
+| `claude_code.api_request` (CLI 2.1.300+) | `cache_5m_tokens` / `cache_1h_tokens` from `cache_creation_5m_tokens` / `cache_creation_1h_tokens`, so a live row is billed on its real cache TTLs without waiting for the transcript |
+| `claude_code.api_request` (2.1.273+, `OTEL_LOG_TOOL_DETAILS=1`) | `skill`, `plugin`, `mcp_server`, `mcp_tool` - the cost attribution `/usage` shows. A redacted name is stored as unknown, never as the placeholder |
+| any subagent event (2.1.310+) | `agent_name` from `agent_id` - the same id that names `subagents/agent-<id>.jsonl`, so live subagent rows join the `agents` table straight away - and `parent_agent_id` |
+| `claude_code.tool_result` (2.1.310+) | `tool_calls.request_id`, the request whose response asked for the call |
+| `claude_code.subagent_completed` | the `agents` row's type, resolved model, duration, tool uses and tokens |
+| `claude_code.api_refusal`, `api_retries_exhausted`, `compaction`, `skill_activated`, `retention_sweep` | `session_events` kinds `refusal`, `retries_exhausted`, `compaction` (pre/post tokens; the transcript's own `compact` events are kept separate so the two never double count), `skill` (name and how it was triggered) and `retention_sweep` (transcripts Claude Code deleted) |
+| `claude_code.hook_execution_complete` | failures only, as `hook_error`; one row per successful hook run would be one per tool call |
+| Cowork (`service.name=cowork`, unprefixed event names) | the same handlers, filed under the Cowork product. Written from the documented shape; not yet checked against a real Cowork export, which needs a Team or Enterprise plan |
 
 Two details worth knowing:
 
@@ -796,10 +929,10 @@ If your organization has contracted rates, an administrator sets
 in managed settings and Claude Code reports *those* rates in `cost_usd`. Since
 the numbers on the page then mean something different, every live row is
 stamped with the basis in force when it arrived — `cost_basis` is `contracted`
-when `modelPricing` is found, `list` otherwise. The files checked, in order:
+when a managed `modelPricing` is found, `list` otherwise. The files checked,
+in order:
 
 ```
-$CLAUDE_CONFIG_DIR/settings.json  (or ~/.claude/settings.json)
 /Library/Application Support/ClaudeCode/managed-settings.json   macOS
 /etc/claude-code/managed-settings.json                          Linux and WSL
 C:\Program Files\ClaudeCode\managed-settings.json               Windows
@@ -807,10 +940,11 @@ C:\Program Files\ClaudeCode\managed-settings.json               Windows
 ```
 
 `modelPricing` is a managed-scope key — Claude Code ignores it in user,
-project and local settings. The user file is read anyway so that someone
-trying the setting locally sees why the label did not change, but only a
-managed source actually alters the costs Claude Code reports. The result is
-cached for five minutes.
+project and local settings and in `--settings` — so only the managed files
+are read. (Earlier versions read the user file too and labelled rows
+`contracted` for a setting the CLI was ignoring.) The result is cached for
+five minutes. The same rows feed the estimates for transcript-only rows; see
+"Pricing and cost estimates".
 
 `python check_live.py` reports the fill rate of each of these columns over the
 newest rows, which is the quick way to confirm live capture is working (and to
@@ -826,6 +960,7 @@ your machine or your history gets long:
 | `--no-prompt-text` | Blanks prompt text and session titles (a title summarises the conversation). Every number survives; nothing you typed is embedded. The page says it was redacted, no conversation pages are written (earlier ones are removed), and the `/insights` link is withheld from the page and from `index.html`: it is a `file:` URL under your home directory, so it carries your account name. |
 | `--max-rows N` | Embeds only the newest N prompts (default 8000; `0` for no limit). |
 | `--conversations N` | Writes a conversation page for the newest N prompts (default 300; `0` for none). |
+| `--out DIR` | Writes `dashboard.html`, `index.html` and `conversations/` into DIR instead of the repository - a build for sharing, or a test build that the receiver's page should not be mixed up with. |
 | `--db PATH` | Reads a database somewhere other than beside the script. |
 
 The payload is re-parsed by the browser on every load and every 5-minute
@@ -917,9 +1052,18 @@ receiver to resume live rebuilds. `build_dashboard.py` also prints a note when
 it sees a receiver listening on 127.0.0.1:4318, so the reminder appears where
 you are standing.
 
-(It does not restart itself. Exiting and re-execing were both tried: Windows
-Task Scheduler did not restart on a non-zero exit, and a re-exec left nothing
-running at all — worse than a stale page.)
+**Under a supervisor it restarts itself.** Started with
+`--exit-on-code-change` - which `python install.py service install` always
+passes - the receiver finishes what it is doing, closes the database and
+exits with status 0 as soon as its code changes, and the supervisor starts the
+new version: the Task Scheduler task's one-minute heartbeat trigger on
+Windows (measured: back 59 seconds after the exit), `Restart=always` under
+systemd. Without a supervisor leave the flag off, or nothing will be left
+running. That is why it is opt-in: exiting and re-execing on their own were
+both tried before - an at-logon task with only "restart on failure" did not
+restart on a non-zero exit, and a re-exec left nothing listening at all,
+which is worse than a stale page. The heartbeat trigger is what makes exiting
+safe.
 
 ## Optional: SessionEnd hook (fresh data without a daemon)
 
@@ -929,7 +1073,23 @@ Code tell this project when a session finishes: `hooks/session_end_hook.py`
 reads the [hook payload](https://code.claude.com/docs/en/hooks) from stdin,
 ingests the one transcript it names, and rebuilds `dashboard.html`.
 
-Add to `~/.claude/settings.json`:
+`python install.py hook install` adds it to `~/.claude/settings.json`,
+together with three smaller hooks (`--events` picks a subset, `--settings
+PATH` another file, `--dry-run` shows the change, `hook uninstall` removes
+only what it added). It refuses a settings file that is not a JSON object
+rather than overwriting it, backs the file up first
+(`settings.json.claude-lens-YYYYMMDD-HHMMSS.bak`, newest five kept), writes
+atomically, leaves other tools' hooks in the same events alone, and changes
+nothing when run twice.
+
+| Event | What it records |
+|---|---|
+| SessionEnd | ingests the session's transcript and rebuilds the page (the rebuild is skipped while a receiver is listening) |
+| SubagentStop | ingests that subagent's own transcript (`agent_transcript_path`), no rebuild; async |
+| StopFailure | a `stop_failure` session event whose detail is the CLI's error kind (`rate_limit`, `billing_error`, `server_error`, ...); async |
+| SessionStart (`resume` / `fork` only) | a `resume` session event: the context size and whether the prompt cache had likely expired, with the CLI's own cache-write *estimate* in the detail; async |
+
+By hand, the entry looks like this:
 
 ```json
 "hooks": {
@@ -938,7 +1098,8 @@ Add to `~/.claude/settings.json`:
       "hooks": [
         {
           "type": "command",
-          "command": "python3 /path/to/claude-lens/hooks/session_end_hook.py",
+          "command": "/path/to/python",
+          "args": ["/path/to/claude-lens/hooks/session_end_hook.py"],
           "timeout": 60
         }
       ]
@@ -947,16 +1108,21 @@ Add to `~/.claude/settings.json`:
 }
 ```
 
-On Windows use `hooks\session_end_hook.ps1`; on Linux/macOS
-`hooks/session_end_hook.sh` is there if you would rather not name an
-interpreter. Both wrappers find a Python and the script relative to
-themselves, so the repository can live anywhere.
+**Use the `command` + `args` form.** On Windows Claude Code runs a hook's
+command string through Git Bash, where `python3` usually does not exist
+("python3: command not found") and a path with a space needs quoting. With
+`args` there is no shell at all, and `install.py` writes the absolute path of
+the Python that ran it. The `hooks\session_end_hook.ps1` and
+`hooks/session_end_hook.sh` wrappers still work for an entry written by hand
+the old way.
 
-**Set the `timeout`.** SessionEnd hooks share a 1.5-second budget unless a
-per-hook `timeout` raises it (up to 60 seconds), and a dashboard rebuild does
-not fit in 1.5 seconds. If you would rather keep the hook instant, add
-`--no-build` to the command and let the next `generate-dashboard` run render
-the page; the ingest alone is milliseconds.
+**Set the `timeout`, and do not make SessionEnd `async`.** SessionEnd hooks
+share a 1.5-second budget unless a per-hook `timeout` raises it (up to 60
+seconds), and a dashboard rebuild does not fit in 1.5 seconds. `async` looks
+like the way round that, but Claude Code kills an async SessionEnd hook when
+the CLI exits: a 5-second probe never finished (CLI 2.1.336, `claude -p`). If
+you would rather keep the hook instant, add `--no-build` and let the next
+`generate-dashboard` run render the page; the ingest alone is milliseconds.
 
 What the hook guarantees:
 
@@ -966,6 +1132,7 @@ What the hook guarantees:
 | Writes nothing to stdout | Claude Code interprets hook stdout, so everything the ingester or builder prints is captured into the log instead. |
 | Skips the rebuild when a receiver is listening | The receiver owns `dashboard.html`; two writers would fight. |
 | Logs to `hooks/hook.log` | Rotated at 1 MB, one backup kept. One line per session: what was ingested, whether the page was rebuilt, and how long it took. |
+| Reads stdin as UTF-8 | Python on Windows would otherwise decode the payload as cp1252 and garble any non-ASCII path or prompt. |
 
 `--db PATH` picks a database, and `--transcript PATH` ingests a named file
 instead of the one on stdin (useful when testing the hook by hand).
@@ -1018,7 +1185,8 @@ sources.py discovers, jsonl_ingest.py parses:
     plan history, session names          Claude Desktop, optional
                      │
                      ▼
-Claude Code ──OTLP/HTTP (json)──►  receiver.py  ──►  metrics.db
+Claude Code ──OTLP/HTTP──────────►  receiver.py  ──►  metrics.db
+  (protobuf or json)
               (optional, live)          │                │
         reconciles hourly, rebuilds ────┘                ├──► build_dashboard.py ──► dashboard.html
         the dashboard within a minute                    └──► digest.py ──────────► reports/*.html
@@ -1046,8 +1214,10 @@ before their transcript was read.
 | `jsonl_ingest.py` | Transcript ingest/reconcile (`--force` = full re-parse) |
 | `build_dashboard.py` | Aggregates metrics.db → dashboard.html |
 | `report_index.py` | Writes index.html linking every report |
-| `receiver.py` | Optional live OTLP listener + scheduler (`--db`, `--port`) |
-| `hooks/session_end_hook.py` | Optional SessionEnd hook: ingest one transcript, refresh the page (`.sh` / `.ps1` wrappers alongside) |
+| `receiver.py` | Optional live OTLP listener + scheduler (`--db`, `--port`, `--exit-on-code-change`) |
+| `otlp_proto.py` | Standard-library decoder for OTLP/HTTP protobuf log exports |
+| `install.py` | Installs/removes the hooks, the OTel settings block and the receiver service (`--dry-run`, `--settings`) |
+| `hooks/session_end_hook.py` | Optional hooks: SessionEnd ingest + rebuild, SubagentStop ingest, StopFailure and resume events (`.sh` / `.ps1` wrappers alongside) |
 | `conversations.py` | Per-prompt conversation pages rendered from the transcripts |
 | `digest.py` | Weekly digest with collision-proof filenames (`--db`) |
 | `template.html` | Dashboard UI (no external deps) |
@@ -1058,6 +1228,9 @@ before their transcript was read.
 | `test_pricing.py` | Test suite (rates, cache multipliers, fast mode, retirement, overrides) |
 | `test_receiver.py` | Test suite (OTel attribute mapping, dirty fingerprint, SessionEnd hook) |
 | `test_build.py` | Test suite (payload contract, cache misses, blocks, conversation pages, digest) |
+| `test_ingest.py` | Test suite (transcript parsing, schema migrations, merge rules) |
+| `test_install.py` | Test suite (settings merge, backups, hook dispatch, service definitions) |
+| `.github/workflows/test.yml` | CI: every test file on Windows and Ubuntu, Python 3.9 and 3.13 |
 
 ## Chart metrics
 
@@ -1110,6 +1283,47 @@ CLI-reported cost where available; cost views show the "without caching"
 counterfactual.
 
 ## Other dashboard features
+
+What schema v11's data shows on the page:
+
+- **Claude Code's own session figure.** The sessions view carries a
+  "Claude Code $" column beside this page's estimate: the CLI's `cost-state`
+  total, shown as "at least $X" because a run that exited without recording
+  one is missing from it. Where part of it is the CLI's fallback guess for a
+  model it cannot price, it also carries `~` and says so. A session whose
+  figure is higher and that used WebSearch says in words that WebSearch's own
+  requests never reach the transcript.
+- **Rates are checked against it.** For every model, the CLI's per-model
+  cost over recent sessions is compared with what this page's tables give for
+  the same token counts; a model that disagrees by more than 2% is named in
+  the notice bar. That is how a stale rate card shows itself next time.
+- **Retention.** The notice bar says how many of this machine's sessions have
+  lost their transcript to Claude Code's `cleanupPeriodDays` sweep (30 days
+  by default), and how to keep them longer. Their rows stay, but they can no
+  longer be re-parsed or repaired.
+- **Cost by skill, plugin and MCP server**, as a chart view and in the prompt
+  detail, with the share of cost that ran under none of them stated rather
+  than hidden. A request counts toward every skill or MCP tool it ran under,
+  so to count how often a skill was *invoked* use the tool-call figures.
+- **Who and where.** Session titles come from `/rename` first, then a
+  Desktop title, then the CLI's generated title. Sessions show their surface
+  (CLI, VS Code, Desktop, Agent SDK, remote), their pull requests
+  (`example/app#42`), and where they came from (forked, cleared, compacted,
+  spawned). With more than one account in the data, an account filter appears
+  (a short hash, never an email).
+- **Turns nobody typed** - scheduled, `/loop`, teammate, background - carry a
+  label, and the prompt detail shows the CLI's turn time, thinking time,
+  multi-iteration requests and any model substitution (asked for one model,
+  served by another).
+- **Cache misses by request shape.** A miss whose request has a different
+  shape hash from the previous main-thread request is attributed to "request
+  shape changed" - a tool list or system prompt that moved under the cache.
+  On real data that explained 21 of the 22 otherwise unexplained misses that
+  had a hash, against 0.6% of cache hits.
+- **Retired models** are marked wherever models are listed, including ones
+  with an announced retirement date.
+- **Errors** count stop failures, refusals and exhausted retries alongside
+  API errors, and sessions show their stop-hook runs and failures.
 
 - **Compact tiles, with the detail on hover** — the summary tiles are about
   50px tall, half what they were: label and value only, no explanatory line
@@ -1376,16 +1590,29 @@ add a changelog line in `db.py` and below.
 | 8 | Per-request detail: `api_requests` gains `effort`, `speed`, `thinking_tokens`, `stop_reason`, `server_tool_requests`, `service_tier`, `inference_geo`, `context_tokens`, `cost_basis` and `error`; `tool_calls` gains `input_bytes`, `result_bytes`, `is_error`, `duration_ms` and `error_type`; `sessions` gains `git_branch`, `cli_version`, `entrypoint`, `permission_mode`, `transcript_path`, `first_ts` and `last_ts`; `prompts` gains `kind`. New tables `agents` (one row per subagent launch, with the requested and resolved model) and `session_events` (context readings, compactions, model/effort/speed switches). Transcript rows stop being insert-or-ignore: a re-parse may raise an existing transcript row but never lower it, and never touches an OTel row. Clears `ingest_state` to force that re-parse, and strips the `agent-` filename prefix from `agent_name` so subagent rows join `agents` |
 | 9 | Repairs two columns live telemetry had been overwriting, and indexes two hot lookups. OTel wrote the subagent *type* into `agent_name`, where a transcript writes the CLI's agentId — the only value that joins the `agents` table — so a live machine lost every subagent span, resolved model and description. `agent_name` now fills rather than replaces, the receiver stops sending the type (`query_source` already carries it as `agent:builtin:<type>`), and OTel rows holding a type are cleared so a re-parse restores the id. OTel rows written before the cache-TTL fix stored `0`/`0` for the 5m/1h split; zero is a value `COALESCE` keeps, so no re-parse could correct them and the writes were billed at the unsplit 1h multiplier — those are reset to NULL and refilled. Adds `idx_tool_session` and `idx_prompts_session`. Clears `ingest_state` |
 | 10 | No column change. Usage in sessions started by another agent ("peer" turns, no human prompt) is attributed to the latest prompt instead of dropped - 1,031 requests on one real machine, with every human-started session unchanged; tool calls fill `prompt_id`/`session_id`/`ts`/`agent_name` on conflict, so a live subagent call gets the transcript's agent id (and file-history recovery can run for live sessions); OTel's `<REDACTED>` prompt text is replaced by the transcript's; prompts adopt their session's project, so one session reached through two spellings of its cwd is no longer split; migrations run one locked transaction per step. Clears `ingest_state` to backfill |
+| 11 | What CLIs up to 2.1.334 record. `api_requests` gains `web_search_requests`, `requested_model`, `advisor_model`, `thinking_ms`, `iterations`, `shape_hash`, `parent_agent_id`, `skill`, `plugin`, `mcp_server` and `mcp_tool` (all fill-only against an OTel row); `sessions` gains `custom_title`, `ai_title`, `account_uuid`, `org_uuid`, `parent_session_id`, `derived_via`, `session_kind` and `ccr_session_id`; `agents` gains `duration_ms`, `tool_uses` and `total_tokens`; `tool_calls` gains `request_id`. New tables `cli_cost` (the transcript's `cost-state`: Claude Code's own session total) and `pr_links`. Worktree sessions are folded into their repository's project in place. Clears `ingest_state` to backfill |
 
 ## Known limitations
 
 - Headless `claude -p` prompts that predate OTel enablement show
   "(prompt text unavailable)"; live sessions carry text via OTel.
-- Format handling is derived from transcripts written by CLI 2.1.168 and
-  later. Much older layouts may still parse — nothing assumes a version — but
-  they have not been tested against real data.
+- Format handling is derived from transcripts written by CLI 2.1.168 through
+  2.1.334. Much older layouts may still parse — nothing assumes a version — but
+  they have not been tested against real data. Anthropic documents the
+  transcript format as internal and liable to change in any release, so a CLI
+  update can still move a field; the fill rates `check_live.py` reports are
+  the first place that shows.
 - A brand-new session may show project `?` until the next ingest maps its
   session to a working directory.
+- Claude Code on the web, cloud scheduled tasks and Claude in Slack run on
+  Anthropic's machines and leave no local transcript. They appear here only if
+  that environment's own OTel settings point at a receiver you run. The Claude
+  Code Analytics API reports API-key (Console) usage, not claude.ai
+  subscriptions, so it cannot fill the gap either.
+- Claude Code's built-in `/usage` (and `/insights`) read the same local
+  history this does, for one machine; what this adds is history past
+  `/clear`, other machines and directories, per-prompt cost, and the
+  breakdowns above. Neither sees the other machine's sessions.
 - Claude Chat conversations are not collectable: they live server-side, and
   the desktop app keeps no local per-conversation or token record. Its
   `plan-usage-history.json` *is* read, but only as an account-wide rate-limit

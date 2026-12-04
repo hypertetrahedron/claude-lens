@@ -20,7 +20,8 @@ not as its neighbour claude-opus-5, which would be a confident wrong figure.
 What can move a rate off the base table, in the order resolve() applies it:
 
   promotion     INTRO_PRICES, a rate that expires on a date. First-party only.
-  fast mode     FAST_PRICES, Claude Opus 5.5 / Opus 5 / Opus 4.8 at 2x list.
+  fast mode     FAST_PRICES, Claude Fable 5.2 / Opus 5.5 / Opus 5 at 2x list
+                (and Opus 4.8, for requests made before 2026-11-30).
                 First-party only - fast mode does not exist on Bedrock, Vertex or Foundry.
   data residency  GEO_PREMIUM_MULT, a 1.1x surcharge for pinning inference to
                 a region (inference_geo="us") on 4.6-and-later models.
@@ -63,8 +64,13 @@ from functools import lru_cache as _lru_cache
 
 PRICES = {
     # Current models
+    # Claude Fable 5.2 is what the `fable` alias resolves to from CLI 2.1.321.
+    # It was missing here until 2026-12, so every request to it came out
+    # unpriced ($0.00, named on the page) rather than estimated.
+    "claude-fable-5-2": (8.0, 40.0),
     "claude-fable-5": (10.0, 50.0),
     "claude-fable-5-1": (10.0, 50.0),
+    "claude-mythos-5-2": (8.0, 40.0),
     "claude-mythos-5": (10.0, 50.0),
     "claude-mythos-5-1": (10.0, 50.0),
     "claude-opus-5-5": (4.0, 20.0),
@@ -122,7 +128,7 @@ PARTNER_PRICES = {
 INTRO_PRICES = {}
 
 # Fast mode: the same model served at up to 2.5x the output tokens per second,
-# billed at 2x list. Claude Opus 5.5, Opus 5 and Opus 4.8 only, and
+# billed at 2x list. Claude Fable 5.2, Opus 5.5 and Opus 5 today, and
 # first-party only - it is not offered on Bedrock, Vertex or Foundry, so a "fast" speed recorded
 # against one of those is a transcript oddity, not a rate change.
 #
@@ -130,7 +136,12 @@ INTRO_PRICES = {}
 # or "fast", stored on api_requests.speed from schema v8. Pass it to resolve()
 # or cost_at() and fast-mode requests are billed at the fast rate instead of
 # being under-counted at half price.
+#
+# Opus 4.8 lost fast mode on 2026-11-30 (and Opus 4.7 on 2026-07-24, before
+# this table had it). The entry stays: a request is billed at the rate of the
+# day it ran, and a fast Opus 4.8 request from November is still a fast one.
 FAST_PRICES = {
+    "claude-fable-5-2": (16.0, 80.0),
     "claude-opus-5-5": (8.0, 40.0),
     "claude-opus-5": (10.0, 50.0),
     "claude-opus-4-8": (10.0, 50.0),
@@ -167,6 +178,7 @@ LONG_PROMPT_SQL = ("(COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0)"
 # than buried in a formula. First-party only.
 GEO_PREMIUM_MULT = 1.1
 GEO_PREMIUM_MODELS = frozenset((
+    "claude-fable-5-2", "claude-mythos-5-2",
     "claude-fable-5", "claude-fable-5-1", "claude-mythos-5", "claude-mythos-5-1",
     "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
     "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
@@ -178,7 +190,15 @@ GEO_PREMIUM_MODELS = frozenset((
 # resolved by the same longest-prefix scan as the rate. A None value means
 # retired on a date this file does not record - the Claude 3 generation, which
 # predates any transcript that is likely to still be on disk.
+#
+# A date in the future is a deprecation that has been announced: status()
+# reports the model active until that day comes, so an entry can be added the
+# day it is announced. (Sonnet 4.5 retired from the Anthropic API on
+# 2026-11-30 but is still served on Bedrock; one date per model is all this
+# table holds, and the first-party one is the one stated.)
 RETIRED = {
+    "claude-opus-4-5": "2027-01-22",
+    "claude-sonnet-4-5": "2026-11-30",
     "claude-opus-4-1": "2026-08-05",
     "claude-opus-4-0": "2026-06-15",
     "claude-opus-4-2025": "2026-06-15",
@@ -225,10 +245,20 @@ CACHE_WRITE_1H_MULT = 2.0
 # cache-heavy agent that is the difference between a right answer and one four
 # times too large, which is why this is a table and not a constant.
 #
-# Claude Opus 5.5 reads at $0.20/MTok against a $4 input rate: 0.05x, half the
-# usual discount rate (and the same dollar figure as Sonnet 5.5's 0.1x of $2).
+# Claude Fable 5.2 and Mythos 5.2 read at $0.20/MTok against $8: 0.025x too.
+#
+# Claude Opus 5.5 reads at $0.20/MTok against a $4 input rate, and Claude
+# Sonnet 5.5 at $0.10/MTok against $2: 0.05x, half the usual discount rate.
+# Sonnet 5.5 sat at the default 0.1x here until 2026-12, billing its cache
+# reads - most of what a session spends - at twice the real rate. The CLI's
+# own per-session totals (the transcript's `cost-state` record) are what
+# exposed it: solving them for the cache-read rate gives $0.10 on every
+# session tried. test_pricing.CliCostAgreement keeps the two in step.
 CACHE_READ_MULT_BY_MODEL = {
     "claude-opus-5-5": 0.05,
+    "claude-sonnet-5-5": 0.05,
+    "claude-fable-5-2": 0.025,
+    "claude-mythos-5-2": 0.025,
     "claude-fable-5-1": 0.025,
     "claude-mythos-5-1": 0.025,
 }
@@ -240,8 +270,14 @@ CACHE_READ_MULT_BY_MODEL = {
 # requests in that batch correctly - see cost_at(speed=...). long_mult is the
 # LONG_PROMPT_MULT that applies to a long prompt, or None where the model has
 # one card - see cost_at(long_prompt=...).
-Rate = _namedtuple("Rate", "inp out cache_read_mult fast_inp fast_out long_mult")
-Rate.__new__.__defaults__ = (None, None, None)
+#
+# write_5m/write_1h are absolute cache-write rates, set only by a managed
+# `modelPricing` row (see load_managed_pricing): Claude Code bills that row's
+# cacheWrite as written rather than as a multiple of input, so a Rate built
+# from one has to carry it the same way. None means "1.25x / 2x input".
+Rate = _namedtuple("Rate", "inp out cache_read_mult fast_inp fast_out long_mult "
+                           "write_5m write_1h")
+Rate.__new__.__defaults__ = (None, None, None, None, None)
 
 ANTHROPIC, BEDROCK, VERTEX = "anthropic", "bedrock", "vertex"
 
@@ -265,6 +301,20 @@ UNSPLIT_CACHE_MULT = {
     BEDROCK: CACHE_WRITE_1H_MULT,
     VERTEX: CACHE_WRITE_1H_MULT,
 }
+
+# Server-side web search bills per search on top of tokens: $10 per 1,000
+# (platform.claude.com/docs/en/about-claude/pricing). Web fetch carries no
+# per-request fee, which is why the two counters are kept apart -
+# api_requests.server_tool_requests sums every server tool and so cannot be
+# priced. Claude Code's own session totals include this fee; an estimate that
+# left it out came in low by exactly $0.01 a search.
+WEB_SEARCH_USD = 0.01
+
+
+def web_search_cost(searches):
+    """USD for `searches` server-side web searches."""
+    return (searches or 0) * WEB_SEARCH_USD
+
 
 OVERRIDE_PATH = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
                               "pricing.local.json")
@@ -327,8 +377,127 @@ def load_overrides(path=OVERRIDE_PATH):
             continue
     MODEL_ALIASES.update({str(k): str(v)
                           for k, v in (raw.get("model_aliases") or {}).items()})
+    if raw.get("ignore_managed_pricing"):
+        _IGNORE_MANAGED[0] = True
     _rebuild_indexes()
     return raw
+
+
+_IGNORE_MANAGED = [False]
+
+
+# ---------------------------------------------------------------------------
+# Managed `modelPricing`
+#
+# An organisation can set its contracted rates in Claude Code's *managed*
+# settings, and the CLI then reports cost at those rates (OTel cost_usd, the
+# transcript's cost-state, /usage). Estimates made here have to use the same
+# rates or a transcript-only row and an OTel row for the same work disagree.
+# The setting is managed-only: Claude Code ignores it in user, project and
+# local settings and in --settings (code.claude.com/docs/en/settings-reference),
+# so only the managed locations are read.
+#
+#   {"modelPricing": {"multiplier": 0.85,
+#                     "overrides": {"claude-sonnet-4-6": {"input": 2.4,
+#                         "output": 12, "cacheRead": 0.24, "cacheWrite": 3}}}}
+#
+# Rates are USD per million tokens. An override row is used exactly as
+# written, with no fast-mode, residency or long-prompt adjustment, which is
+# the CLI's documented behaviour. `multiplier` scales every model that has no
+# row. CLI 2.1.334 added cacheWrite5m / cacheWrite1h (taken here when present)
+# and a Haiku 5.5 `longPrompt` key whose shape is not documented - it is
+# ignored rather than guessed at, so a managed Haiku 5.5 row bills every
+# request at its short-prompt rates.
+#
+# pricing.local.json can opt out with "ignore_managed_pricing": true.
+MANAGED_DIRS = ("/Library/Application Support/ClaudeCode",   # macOS
+                "/etc/claude-code",                          # Linux and WSL
+                r"C:\Program Files\ClaudeCode")              # Windows
+MANAGED_PRICING = {}      # base table key -> Rate-shaped dict, see below
+_MANAGED_EXACT = set()    # override keys naming no model this file knows
+MANAGED_STATE = {"multiplier": None, "paths": []}
+
+
+def managed_settings_paths(dirs=None):
+    """managed-settings.json and its drop-ins, lowest precedence first."""
+    out = []
+    for d in (MANAGED_DIRS if dirs is None else dirs):
+        out.append(_os.path.join(d, "managed-settings.json"))
+        try:
+            names = sorted(_os.listdir(_os.path.join(d, "managed-settings.d")))
+        except OSError:
+            continue
+        out += [_os.path.join(d, "managed-settings.d", n)
+                for n in names if n.endswith(".json")]
+    return out
+
+
+def _rate_number(value, high):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if 0 <= value <= high else None
+
+
+def load_managed_pricing(paths=None):
+    """Read managed `modelPricing` into MANAGED_PRICING. Returns the paths used.
+
+    Later files win, key by key, which is how drop-ins layer over the base
+    file. A row missing any required rate is skipped - the CLI requires all
+    four, so a partial row is one it would not have applied either.
+    """
+    MANAGED_PRICING.clear()
+    _MANAGED_EXACT.clear()
+    MANAGED_STATE["multiplier"] = None
+    MANAGED_STATE["paths"] = []
+    for path in (managed_settings_paths() if paths is None else paths):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = _json.load(f)
+        except (OSError, ValueError):
+            continue
+        mp = data.get("modelPricing") if isinstance(data, dict) else None
+        if not isinstance(mp, dict):
+            continue
+        MANAGED_STATE["paths"].append(path)
+        mult = _rate_number(mp.get("multiplier"), 10)
+        if mult:
+            MANAGED_STATE["multiplier"] = mult
+        for model, row in (mp.get("overrides") or {}).items():
+            if not isinstance(row, dict):
+                continue
+            inp = _rate_number(row.get("input"), 10000)
+            out = _rate_number(row.get("output"), 10000)
+            read = _rate_number(row.get("cacheRead"), 10000)
+            write = _rate_number(row.get("cacheWrite"), 10000)
+            w5 = _rate_number(row.get("cacheWrite5m"), 10000)
+            w1 = _rate_number(row.get("cacheWrite1h"), 10000)
+            w5 = write if w5 is None else w5
+            w1 = write if w1 is None else w1
+            if None in (inp, out, read, w5, w1):
+                continue
+            MANAGED_PRICING[str(model)] = {"inp": inp, "out": out,
+                                           "read": read, "w5": w5, "w1": w1}
+    # A key naming a model this table knows covers every snapshot and
+    # provider spelling of it; any other key is one exact id, so it is added
+    # to the tables to make it resolvable at all.
+    for key in list(MANAGED_PRICING):
+        canon, _ = canonical_model(key)
+        found = _resolve_base(canon or key, None) if canon else None
+        if found is None:
+            _MANAGED_EXACT.add(key)
+            for table in PROVIDER_PRICES.values():
+                table.setdefault(key, (MANAGED_PRICING[key]["inp"],
+                                       MANAGED_PRICING[key]["out"]))
+        elif found[0] != key:
+            MANAGED_PRICING.setdefault(found[0], MANAGED_PRICING[key])
+            del MANAGED_PRICING[key]
+    _rebuild_indexes()
+    return list(MANAGED_STATE["paths"])
+
+
+def managed_pricing_active():
+    """True when a managed modelPricing is shaping these estimates."""
+    return bool(MANAGED_PRICING or MANAGED_STATE["multiplier"])
 
 
 _rebuild_indexes()
@@ -340,6 +509,8 @@ _BY_PREFIX = _BY_PREFIX_BY_PROVIDER[ANTHROPIC]
 _BEDROCK_ARN = _re.compile(r"^arn:aws[a-z-]*:bedrock:", _re.I)
 _BEDROCK_REGION_PREFIXES = ("us.", "eu.", "apac.", "global.", "us-gov.")
 _BEDROCK_VERSION_SUFFIX = _re.compile(r"-v\d+:\d+$")
+_GATEWAY_PREFIX = "anthropic/"
+_DOTTED_VERSION = _re.compile(r"(\d)\.(\d)")
 
 # What may follow a table key for the id to still be that model. A version
 # continues in "-<1-2 digits>" (opus-5 -> opus-5-5, opus-4-1 -> opus-4-10), so
@@ -402,6 +573,14 @@ def canonical_model(raw):
         if provider == ANTHROPIC:
             provider = VERTEX
         body = body.replace("@", "-")
+    if body.startswith(_GATEWAY_PREFIX):
+        # An LLM gateway's spelling of an Anthropic model, as routed through
+        # ANTHROPIC_BASE_URL: "anthropic/claude-sonnet-5.5". The gateway
+        # passes Anthropic's list price through, so it is priced as the
+        # first-party model, with the dotted version turned back into the
+        # id's hyphens. (Seen on real transcripts, 2026-11; these rows were
+        # reported unpriced before.)
+        body = _DOTTED_VERSION.sub(r"\1-\2", body[len(_GATEWAY_PREFIX):])
 
     # An operator-supplied mapping decides the model name, but never the
     # provider: an aliased Bedrock deployment is still billed at Bedrock
@@ -412,6 +591,9 @@ def canonical_model(raw):
         body = alias.replace("@", "-")
 
     if not body.startswith("claude-"):
+        if text in _MANAGED_EXACT:
+            # A gateway model the organisation prices in managed settings.
+            return text, ANTHROPIC
         # an opaque ARN, "<synthetic>", or something we have never seen
         return None, (provider if provider != ANTHROPIC else None)
     return body, provider
@@ -440,6 +622,16 @@ def _resolve_base(model, provider):
     return None
 
 
+def base_model(model, provider=None):
+    """The table key a model id prices as, or None when it is unpriced.
+
+    Two ids with the same base_model() are the same model for billing -
+    a dated snapshot, a `[1m]` decoration, a Bedrock or Vertex spelling.
+    """
+    found = _resolve_base(model, provider) if model else None
+    return None if found is None else found[0]
+
+
 def resolve(model, ts=None, provider=None, speed=None, inference_geo=None):
     """Rate per million tokens for one request's circumstances, or None.
 
@@ -464,6 +656,12 @@ def resolve(model, ts=None, provider=None, speed=None, inference_geo=None):
     base, provider = found
     first_party = provider == ANTHROPIC
 
+    managed = None if _IGNORE_MANAGED[0] else MANAGED_PRICING.get(base)
+    if managed:
+        return Rate(managed["inp"], managed["out"],
+                    managed["read"] / managed["inp"] if managed["inp"] else 0.0,
+                    None, None, None, managed["w5"], managed["w1"])
+
     intro = INTRO_PRICES.get(base)
     if intro and ts and first_party and str(ts) < intro[0]:
         inp, out = intro[1]
@@ -481,12 +679,23 @@ def resolve(model, ts=None, provider=None, speed=None, inference_geo=None):
         if fast:
             fast = (fast[0] * GEO_PREMIUM_MULT, fast[1] * GEO_PREMIUM_MULT)
 
+    mult = None if _IGNORE_MANAGED[0] else MANAGED_STATE["multiplier"]
+    if mult:
+        inp, out = inp * mult, out * mult
+        if fast:
+            fast = (fast[0] * mult, fast[1] * mult)
+
     return Rate(inp, out, CACHE_READ_MULT_BY_MODEL.get(base, CACHE_READ_MULT),
                 fast[0] if fast else None, fast[1] if fast else None,
                 LONG_PROMPT_MULT.get(base))
 
 
-def status(model):
+def _today():
+    import datetime
+    return datetime.date.today().isoformat()
+
+
+def status(model, today=None):
     """"active", "retired" or "unknown" for a model id from any provider.
 
     "unknown" means this file has no entry at all - an unrecognised id or an
@@ -496,7 +705,12 @@ def status(model):
     found = _resolve_base(model, None)
     if found is None:
         return "unknown"
-    return "retired" if found[0] in RETIRED else "active"
+    if found[0] not in RETIRED:
+        return "active"
+    when = RETIRED[found[0]]
+    if when is not None and when > (today or _today()):
+        return "active"                     # announced, not yet retired
+    return "retired"
 
 
 def retired_on(model):
@@ -600,6 +814,13 @@ def cost_at(rate, input_tokens=0, output_tokens=0, cache_read=0,
     may be a sum over many requests, which says nothing about any one of them.
     """
     inp, out = prices(rate, speed, long_prompt)
+    if rate.write_5m is not None:
+        # A managed row: cache writes at its own absolute rates, and a write
+        # whose TTL went unrecorded at the 1h one (what the CLI requests).
+        return (input_tokens * inp + output_tokens * out
+                + cache_read * inp * rate.cache_read_mult
+                + cache_5m * rate.write_5m
+                + (cache_1h + cache_unsplit) * rate.write_1h) / 1_000_000
     unsplit_mult = UNSPLIT_CACHE_MULT.get(provider or ANTHROPIC,
                                           CACHE_WRITE_1H_MULT)
     return (
@@ -610,3 +831,8 @@ def cost_at(rate, input_tokens=0, output_tokens=0, cache_read=0,
         + cache_1h * inp * CACHE_WRITE_1H_MULT
         + cache_unsplit * inp * unsplit_mult
     ) / 1_000_000
+
+
+# Last, because it resolves override keys through canonical_model() and
+# _resolve_base(), which are defined above.
+load_managed_pricing()

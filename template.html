@@ -23,6 +23,7 @@
     --series-3:       #eda100;
     --series-4:       #008300;
     --series-5:       #4a3aa7;
+    --series-6:       #c0397f;
     --hover-wash:     rgba(11,11,11,0.04);
     /* Ironbow ramp for stacked series, ordered by cost: darkest is cheapest,
        brightest is dearest. The classic palette runs black -> purple ->
@@ -72,6 +73,7 @@
       --series-3:       #c98500;
       --series-4:       #008300;
       --series-5:       #9085e9;
+      --series-6:       #e0619f;
       --hover-wash:     rgba(255,255,255,0.06);
       --iron-1:         #7551e0;
       --iron-2:         #a52a86;
@@ -105,6 +107,7 @@
     --series-3:       #c98500;
     --series-4:       #008300;
     --series-5:       #9085e9;
+    --series-6:       #e0619f;
     --hover-wash:     rgba(255,255,255,0.06);
     --iron-1:         #7551e0;
     --iron-2:         #a52a86;
@@ -263,6 +266,7 @@
   .c-1 { fill: var(--series-1); } .c-2 { fill: var(--series-2); }
   .c-3 { fill: var(--series-3); } .c-4 { fill: var(--series-4); }
   .c-5 { fill: var(--series-5); } .c-0 { fill: var(--text-muted); }
+  .c-6 { fill: var(--series-6); } .sw-c6 { background: var(--series-6); }
   .sw-c1 { background: var(--series-1); } .sw-c2 { background: var(--series-2); }
   .sw-c3 { background: var(--series-3); } .sw-c4 { background: var(--series-4); }
   .sw-c5 { background: var(--series-5); } .sw-c0 { background: var(--text-muted); }
@@ -384,6 +388,24 @@
   .sec-head { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
   .mini-seg button { padding: 2px 9px; font-size: 11px; }
   .tl-plot { min-height: 4px; }
+  /* A session longer than TL_VIEW_S of drawn time: the drawing keeps the
+     scale at which twelve hours fill the view and scrolls sideways. Its
+     inline width beats .ctx-svg's width:100%, which would otherwise squeeze
+     it back to the view. */
+  .tl-frame { position: relative; }
+  .tl-scroll { overflow-x: auto; overflow-y: hidden; }
+  .tl-scroll .ctx-svg { max-width: none; }
+  /* The y axis and lane captions, pinned over the left edge so the scale is
+     still on screen wherever the reader has scrolled to. Opaque, in the
+     detail cell's own colour (the card's surface under the cell's wash), so
+     the marks scrolling under it are covered rather than printed through
+     the labels. The bottom is left clear for the scrollbar. */
+  .tl-gutter {
+    position: absolute; left: 0; top: 0; pointer-events: none;
+    background: linear-gradient(var(--hover-wash), var(--hover-wash)),
+                var(--surface-1);
+  }
+  .tl-gutter svg { display: block; }
   .mini-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px;
     color: var(--text-secondary); margin: 6px 0 0; }
   .mini-legend .sw { display: inline-block; width: 9px; height: 9px;
@@ -528,6 +550,18 @@
     font-size: 11px; margin: 0 4px 2px 0; white-space: nowrap;
   }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--series-1); margin-right: 5px; }
+  /* A model that is gone (or going): a hollow dot and a dashed, muted pill,
+     with the date in its title. Two classes beat .pill and three beat .dot,
+     so these win the cascade without !important. */
+  .pill.m-retired { color: var(--text-muted); border-style: dashed; }
+  .pill.m-retired .dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-muted); }
+  .pill.m-retiring .dot { background: var(--series-3); }
+  /* Who spoke, on a prompt no person typed: a scheduled run, a slash
+     command, a teammate. Sits at the front of the clamped prompt text. */
+  .pill.pk { margin: 0 5px 0 0; padding: 0 6px; font-size: 10.5px; }
+  /* Links inside a detail panel (a session's pull requests) in the page's
+     own accent rather than the browser's default blue/purple. */
+  .detail a:not(.btn) { color: var(--series-1); }
   .muted { color: var(--text-muted); }
   tr.detail-row td { background: var(--hover-wash); padding: 10px 14px 14px; }
   .detail { display: flex; gap: 32px; flex-wrap: wrap; font-size: 12.5px; }
@@ -622,6 +656,7 @@
       <button data-range="0">All</button>
     </span>
     <select id="f-kind" aria-label="Product" hidden></select>
+    <select id="f-account" aria-label="Account" hidden></select>
     <select id="f-project" aria-label="Project"></select>
     <select id="f-model" aria-label="Model"></select>
     <input id="f-search" type="search" placeholder="Search prompts and sessions…" aria-label="Search prompts and sessions">
@@ -705,6 +740,7 @@
         <option value="agents">Subagent share / day</option>
         <option value="tools">Tool cost (top 12)</option>
         <option value="skills">Skill invocations (top 12)</option>
+        <option value="attr">Cost by skill / plugin / MCP</option>
         <option value="errors">Tool errors / day</option>
       </select>
     </div>
@@ -760,11 +796,25 @@ const DATA = /*__DATA__*/null;
    else looks at them, so the rest of the script sees the shape it always saw.
    A payload with a plain `rows` array (an older dashboard.html) is passed
    through untouched. */
+/* One frozen empty list for every row with nothing in a list field, rather
+   than thousands of fresh ones. */
+const NONE = Object.freeze([]);
+/* The v4 columns (attr, turn_ms, fails, pkind, folded, rq) are empty on
+   almost every row, so they travel as [row index, value] pairs - or 0 when
+   no row has one - and are looked up by index here. */
+const pairMap = (col) => {
+  const m = new Map();
+  if (Array.isArray(col)) for (const [i, v] of col) m.set(i, v);
+  return m;
+};
 function rehydrate(d) {
   if (!d.cols) return d.rows || [];
   const S = d.strings, C = d.cols, n = d.n_rows, out = new Array(n);
   const T = C.title || 0, CV = C.conv || 0;
   const str = (i) => (i == null ? null : S[i]);
+  const PA = pairMap(C.attr), PT = pairMap(C.turn_ms), PF = pairMap(C.fails),
+        PK = pairMap(C.pkind), PD = pairMap(C.folded), PQ = pairMap(C.rq);
+  const named = (l) => l ? l.map(x => [S[x[0]], x[1]]) : NONE;
   for (let i = 0; i < n; i++) {
     const models = C.models[i].map(m => ({
       model: S[m[0]], in: m[1], out: m[2], cr: m[3], cw: m[4],
@@ -803,6 +853,23 @@ function rehydrate(d) {
          `Skill:<name>` carrying the cost share; this is the same fact keyed
          by name so nothing downstream has to split a label apart. */
       skills: (C.skills ? C.skills[i] : []).map(s => [S[s[0]], s[1]]),
+      /* [dimension, name, USD]: what drove the requests - "skill", "plugin"
+         or "mcp" - priced the same way as `cost`. The dimensions overlap (a
+         plugin's skill can call its MCP server), so they are never summed. */
+      attr: PA.has(i) ? PA.get(i).map(a => [S[a[0]], S[a[1]], a[2]]) : NONE,
+      /* The CLI's own turn timer, ms, where it recorded one. */
+      turn_ms: PT.has(i) ? PT.get(i) : null,
+      /* [kind, n]: stop-hook failures, refusals, retries given up on. */
+      fails: named(PF.get(i)),
+      /* Who spoke, when it was not a person: "command", "scheduled", "loop",
+         "team", ... null for an ordinary typed prompt. `folded` counts the
+         harness turns folded into this one, by kind. */
+      pkind: PK.has(i) ? S[PK.get(i)] : null,
+      folded: named(PD.get(i)),
+      rq: PQ.has(i) ? (q => ({ think_ms: q[0], iter_n: q[1], iter_max: q[2],
+                              sub: q[3].map(x => [S[x[0]], S[x[1]], x[2]]),
+                              adv: q[4].map(x => S[x]) }))(PQ.get(i))
+                    : null,
     };
     if (T && T[i]) r.title = T[i];
     out[i] = r;
@@ -816,7 +883,8 @@ function rehydrate(d) {
    index are named here rather than guessed at, because an id that happens to
    be a number would otherwise be indexed into the string table by accident. */
 const TABLE_STRINGS = {
-  sessions: ["id", "title", "project", "kind", "effort", "subagent_ttl"],
+  sessions: ["id", "title", "project", "kind", "effort", "subagent_ttl",
+             "entry", "skind", "account", "parent", "via"],
   blocks: [],
   agent_spans: ["session", "type", "desc", "model"],
 };
@@ -832,7 +900,9 @@ function rehydrateTable(d, key) {
   for (let i = 0; i < t.n; i++) {
     const o = {};
     for (const k of names) {
-      const v = C[k][i];
+      // 0 instead of a column: nothing in it on any record (compact_table's
+      // sparse_cols), so null throughout.
+      const v = C[k] === 0 ? null : C[k][i];
       o[k] = isStr.has(k) ? (v == null ? null : S[v])
            : isList.has(k) ? (v || []).map(x => S[x])
            : v;
@@ -850,7 +920,10 @@ function rehydrateTable(d, key) {
    cause, event, turn, tools, terr} objects. `turn` is 1 on the first request
    of a prompt, which is what the session timeline rules its turn bands off;
    `tools`/`terr` are the tool calls, and the failed ones, whose results that
-   request is carrying. */
+   request is carrying, and `tl` is the same calls broken down by tool. One
+   shared frozen empty list stands in for "none" on the many points that made
+   no calls, rather than a fresh array on each. */
+const NO_TOOLS = Object.freeze([]);
 function rehydrateCtx(d) {
   const t = d.ctx;
   if (!t || !t.cols) return Array.isArray(t) ? t : [];
@@ -860,7 +933,7 @@ function rehydrateCtx(d) {
     acc += C.t[i];
     out[i] = { session: null, t: acc, ctx: C.ctx[i], cr: C.cr[i], cw: C.cw[i],
                model: null, miss: 0, cause: null, event: null, turn: 0,
-               tools: (C.tools && C.tools[i]) || 0, terr: 0 };
+               tools: (C.tools && C.tools[i]) || 0, terr: 0, tl: NO_TOOLS };
   }
   for (const key of ["session", "model"]) {
     const runs = (t.runs && t.runs[key]) || [];
@@ -876,6 +949,12 @@ function rehydrateCtx(d) {
   for (const p of sp.event || []) out[p[0]].event = S[p[1]];
   for (const i of sp.turn || []) out[i].turn = 1;
   for (const p of sp.terr || []) out[p[0]].terr = p[1];
+  // [name, calls, failed, duration ms, result bytes], per tool, most-called
+  // first; ms and bytes are null where no call of that name reported them,
+  // and a trailing null is left off the wire altogether.
+  for (const p of sp.tl || [])
+    out[p[0]].tl = p[1].map(a => ({ name: S[a[0]], n: a[1], err: a[2],
+                                    ms: a[3] ?? null, bytes: a[4] ?? null }));
   return out;
 }
 DATA.rows = rehydrate(DATA);
@@ -1074,6 +1153,7 @@ function sanitizeRf(v) {
 const state = { range: RANGE_VALUES.includes(saved.range) ? saved.range : DEFAULT_RANGE,
                 project: typeof saved.project === "string" && saved.project ? saved.project : "all",
                 kind: typeof saved.kind === "string" && saved.kind ? saved.kind : DEFAULT_KIND,
+                account: typeof saved.account === "string" && saved.account ? saved.account : "all",
                 model: typeof saved.model === "string" && saved.model ? saved.model : "all",
                 q: typeof saved.q === "string" ? saved.q : "",
                 sort: typeof saved.sort === "string" ? saved.sort : "ts",
@@ -1093,6 +1173,7 @@ const state = { range: RANGE_VALUES.includes(saved.range) ? saved.range : DEFAUL
    not just the coarse filters this originally covered. */
 const persist = () => localStorage.setItem("ccu-state", JSON.stringify(
   { range: state.range, project: state.project, kind: state.kind,
+    account: state.account,
     model: state.model, q: state.q, sort: state.sort, dir: state.dir,
     chart: state.chart, group: state.group, cols: state.cols,
     view: state.view, session: state.session,
@@ -1147,7 +1228,28 @@ function initFilters() {
     }
   };
   fill($("f-model"), models, "All models");
+  // A retired model says so in the list, where someone looking for why a
+  // model's line stops will see it first.
+  for (const o of $("f-model").options) {
+    const note = modelNote(o.value);
+    if (note) o.textContent = o.value + " (" + note + ")";
+  }
   if (models.includes(state.model)) $("f-model").value = state.model; else state.model = "all";
+
+  /* One account is the norm and offers nothing to choose; the selector only
+     appears when sessions from more than one account are in the payload.
+     Accounts are short hashes, never an email or a name. */
+  const accounts = [...new Set(sessions.map(s => s.account).filter(Boolean))].sort();
+  const acctSel = $("f-account");
+  acctSel.hidden = accounts.length <= 1;
+  if (accounts.length > 1) {
+    fill(acctSel, accounts.map(a => a), "All accounts");
+    for (const o of acctSel.options)
+      if (o.value !== "all") o.textContent = "Account " + o.value;
+    acctSel.addEventListener("change", e => { state.account = e.target.value; persist(); render(); });
+  }
+  if (!accounts.includes(state.account) || accounts.length <= 1) state.account = "all";
+  acctSel.value = state.account;
 
   // The product selector only earns its place when more than one product has
   // data; on the overwhelmingly common Code-only install it stays hidden.
@@ -1237,6 +1339,7 @@ function initFilters() {
 function filtersAreDefault() {
   return String(state.range) === String(DEFAULT_RANGE) &&
     state.kind === baseKind && state.project === "all" &&
+    state.account === "all" &&
     state.model === "all" && !state.q && !state.session &&
     rfActiveCount() === 0;
 }
@@ -1251,6 +1354,7 @@ function syncFilterControls() {
   if (!kindSel.hidden) kindSel.value = state.kind;
   refreshProjects();               // options depend on the product, so rebuild
   $("f-model").value = state.model;
+  if (!$("f-account").hidden) $("f-account").value = state.account;
   $("f-search").value = state.q;
   for (const k in RF_NUM_INPUTS)
     $(RF_NUM_INPUTS[k]).value = state.rf[k] == null ? "" : String(state.rf[k]);
@@ -1262,6 +1366,7 @@ function resetFilters() {
   state.range = DEFAULT_RANGE;
   state.kind = baseKind;
   state.project = "all";
+  state.account = "all";
   state.model = "all";
   state.q = "";
   state.session = null;
@@ -1493,6 +1598,7 @@ function filtered() {
     (!cutoff || r.ts >= cutoff) &&
     (state.kind === ALL_KINDS || kindOf(r) === state.kind) &&
     (state.project === "all" || r.project === state.project) &&
+    (state.account === "all" || acctOf(r) === state.account) &&
     (state.model === "all" || r.models.some(m => m.model === state.model)) &&
     (!state.session || r.session === state.session) &&
     (!state.q || lcText(r).includes(state.q)) &&
@@ -1502,6 +1608,8 @@ function filtered() {
 /* ---------- sessions ---------- */
 const sessions = DATA.sessions || [];
 const sessById = new Map(sessions.map(s => [s.id, s]));
+/* The account a prompt ran under, by way of its session (a short hash). */
+const acctOf = (r) => { const s = sessById.get(r.session); return s ? s.account : null; };
 /* Session timestamps come from the sessions table rather than from a prompt
    row, so they are not guaranteed to be the same ISO spelling the rows use.
    Comparing them as numbers costs one parse per session and cannot be wrong
@@ -1521,6 +1629,7 @@ function filteredSessions() {
     (!from || tsMs(s.end || s.start) >= from) &&
     (state.kind === ALL_KINDS || (s.kind || DEFAULT_KIND) === state.kind) &&
     (state.project === "all" || s.project === state.project) &&
+    (state.account === "all" || s.account === state.account) &&
     (state.model === "all" || (s.models || []).includes(state.model)) &&
     (!state.q || lcSess(s).includes(state.q)) &&
     rfPassSession(s));
@@ -1640,6 +1749,7 @@ const CHARTS = {
   heat:  { title: "Daily cost", draw: drawHeatmap },
   tools: { title: "Attributed tool cost (top 12)", draw: drawTools },
   skills:{ title: "Skill invocations (top 12)", draw: drawSkills },
+  attr:  { title: "Cost by skill, plugin and MCP server (top 12)", draw: drawAttr },
   cpk:   { title: "Cost per 1,000 lines written",
            val: b => b.lines >= 50 ? b.cost / (b.lines / 1000) : null, fmt: fmtUsd },
   agents:{ title: "Subagent share of output tokens",
@@ -1717,7 +1827,7 @@ function planDays() {
   return out;
 }
 const filterKey = () =>
-  [state.range, state.kind, state.project, state.model, state.q,
+  [state.range, state.kind, state.project, state.model, state.q, state.account,
    state.session || "", JSON.stringify(state.rf), tzLocal].join("\u0001");
 
 function dayBuckets(rs) {
@@ -2118,13 +2228,54 @@ function drawSkills(wrap, rs) {
   drawNamedBars(wrap, totals, fmtFull, "No skills ran in this range.", true);
 }
 
+/* ---------- cost by skill, plugin and MCP server ---------- */
+/* One bar per skill, plugin and MCP server, by the cost of the requests that
+   ran under it - the CLI tags every request inside a skill's or MCP tool's
+   span, not only the one that invoked it, so this is spend under it, not an
+   invocation count (the Skills chart counts those). Priced like the rows.
+   The three overlap - a plugin's skill calling that plugin's MCP server is
+   all three at once - so a bar is never added to another, and the note says
+   how much of the range's cost each dimension accounts for. Most cost has no
+   driver at all (it is the conversation itself), and saying so is the point
+   of the note: a chart of attributed cost alone reads as the whole bill. */
+const ATTR_LABEL = { skill: "skill", plugin: "plugin", mcp: "MCP server" };
+function drawAttr(wrap, rs) {
+  const totals = new Map();
+  const byDim = { skill: 0, plugin: 0, mcp: 0 };
+  let cost = 0;
+  for (const r of rs) {
+    cost += r.cost;
+    for (const [dim, name, usd] of (r.attr || NONE)) {
+      const k = dim + "\u0001" + name;
+      totals.set(k, (totals.get(k) || 0) + usd);
+      byDim[dim] = (byDim[dim] || 0) + usd;
+    }
+  }
+  const nameOf = (k) => k.slice(k.indexOf("\u0001") + 1);
+  const fullOf = (k) => (ATTR_LABEL[k.slice(0, k.indexOf("\u0001"))] || "") +
+                        " " + nameOf(k);
+  drawNamedBars(wrap, totals, fmtUsd,
+                "No requests ran under a skill, plugin or MCP server in this range.",
+                false, nameOf, fullOf);
+  if (!(cost > 0)) return;
+  const pct = (v) => v > 0 && v / cost < 0.005 ? "<1%" : fmtPct(100 * v / cost);
+  let text = "Of " + fmtCost(cost, rs.some(r => r.est)) + " in this range: skills " +
+    pct(byDim.skill) + ", plugins " + pct(byDim.plugin) + ", MCP servers " +
+    pct(byDim.mcp) + " of it ran under one. The rest ran under none; the " +
+    "three overlap, so they do not add up.";
+  if (!rows.some(r => (r.attr || NONE).length))
+    text += " Attribution is recorded by Claude Code 2.1.334 and later; older " +
+            "transcripts carry none.";
+  wrap.append(el("div", "streak", text));
+}
+
 /* Shared bar chart over a Map of name -> value: top 12, descending, with the
    y axis formatted by `fmt`. drawTools and drawSkills differ only in what
    they count and how it reads, so the axes and bars live here. `whole` is
    for counts: niceTop's 1/2/5 ladder quartered gives ticks like 1.25, which
    is a fine dollar amount and a nonsense number of invocations, so the top
    is rounded up to a multiple of four and every tick lands on an integer. */
-function drawNamedBars(wrap, totals, fmt, empty, whole) {
+function drawNamedBars(wrap, totals, fmt, empty, whole, labelOf, tipOf) {
   const top = [...totals.entries()].filter(([, v]) => v > 0)
                                     .sort((a, b) => b[1] - a[1]).slice(0, 12);
   if (!top.length) {
@@ -2157,14 +2308,15 @@ function drawNamedBars(wrap, totals, fmt, empty, whole) {
     const bar = svgEl("rect", { x, y, width: barW, height: h,
                                 rx: Math.min(4, barW / 2), class: "bar",
                                 tabindex: 0 });
-    svgTip(bar, name + ": " + fmt(v));
+    svgTip(bar, (tipOf ? tipOf(name) : name) + ": " + fmt(v));
     svg.append(bar);
     // Fit the label to the band rather than a fixed ten characters: tool
     // names are short ("Bash"), skill names are long and hyphenated
     // ("claude-in-chrome"), and a chart of four bars has room to spell them
     // out. ~7px per character at the tick-label size.
     const cap = Math.max(6, Math.floor(band / 7));
-    const short = name.length > cap ? name.slice(0, cap - 1) + "…" : name;
+    const label = labelOf ? labelOf(name) : name;
+    const short = label.length > cap ? label.slice(0, cap - 1) + "…" : label;
     const t = svgEl("text", { x: padL + i * band + band / 2, y: H - padB + 16,
                               "text-anchor": "middle", class: "tick-label" });
     t.textContent = short;
@@ -2305,6 +2457,9 @@ const CAUSES = [
   ["speed_switch", "speed switch", 3],
   ["idle_gap", "idle gap", 4],
   ["compact", "compaction", 5],
+  /* The CLI's hash of the request's cacheable shape (system prompt, tool
+     list) changed since the previous request - see SHAPE_CAUSE. */
+  ["shape_change", "request shape changed", 6],
   ["unknown", "unknown", 0],
 ];
 const CAUSE_BY = new Map(CAUSES.map(c => [c[0], c]));
@@ -2415,6 +2570,68 @@ function runsOf(points) {
   return runs;
 }
 
+/* Sorted times split into working stretches and the idle runs between them. */
+function segmentsOf(times) {
+  const segs = [];
+  let start = times[0], prev = times[0];
+  for (let i = 1; i < times.length; i++) {
+    if (times[i] - prev > IDLE_GAP_S) {
+      segs.push({ t0: start, t1: prev, idle: false });
+      segs.push({ t0: prev, t1: times[i], idle: true });
+      start = times[i];
+    }
+    prev = times[i];
+  }
+  segs.push({ t0: start, t1: prev, idle: false });
+  return segs;
+}
+
+/* Every time the timeline places a mark at, sorted: the requests and both
+   ends of every subagent run. */
+function timelineTimes(points, spans) {
+  const times = [];
+  for (const p of points) times.push(p.t);
+  for (const sp of spans) { times.push(sp.t0); times.push(sp.t1); }
+  return times.sort((a, b) => a - b);
+}
+
+/* ---------- how wide the timeline is drawn ----------
+   Up to TL_VIEW_S of drawn time, the whole session fits the visible width, as
+   it always has. Past that the drawing keeps the scale at which TL_VIEW_S
+   fills the view and grows wider than it, and the plot scrolls sideways: a
+   five-day session squeezed into one screen drew every turn as a hairline,
+   and the reader could not point at any of them.
+
+   "Drawn time" is what the axis spends its width on, so it depends on the
+   mode. On the elapsed axis it is wall-clock time, first request to last. On
+   the activity axis the idle runs are fixed gutters that take no share of the
+   scale, so it is the working time alone, and each gutter is added on at its
+   own width - a session that worked nine hours across six days fits the view
+   in activity mode and scrolls in elapsed, which is the difference between
+   the two axes stated in pixels.
+
+   TL_MAX_W bounds the SVG for a session that ran for weeks on the elapsed
+   axis; past it the scale gives way rather than the browser. */
+const TL_VIEW_S = 12 * 3600;
+const TL_MAX_W = 120000;
+const TL_PAD_L = 52, TL_PAD_R = 12;
+function timelineWidth(points, spans, visW, mode) {
+  visW = Math.max(visW || 860, 320);
+  const times = timelineTimes(points, spans);
+  if (times.length < 2) return visW;
+  const segs = segmentsOf(times);
+  let drawn = 0, gutters = 0;
+  for (const s of segs) {
+    if (!s.idle) drawn += s.t1 - s.t0;
+    else if (mode === "activity") gutters++;
+    else drawn += s.t1 - s.t0;
+  }
+  if (drawn <= TL_VIEW_S) return visW;
+  const visPlot = visW - TL_PAD_L - TL_PAD_R;
+  const plotW = visPlot * drawn / TL_VIEW_S + gutters * IDLE_PX;
+  return Math.min(Math.ceil(plotW + TL_PAD_L + TL_PAD_R), TL_MAX_W);
+}
+
 function timeScale(times, x0, plotW, mode) {
   const t0 = times[0], t1 = times[times.length - 1];
   if (times.length < 2 || t1 <= t0) {
@@ -2425,17 +2642,7 @@ function timeScale(times, x0, plotW, mode) {
      break is given. In "activity" it is a fixed gutter, in "elapsed" its true
      share of the width. Either way the split exists, because the drawing has
      to know where not to join one working stretch to the next. */
-  const segs = [];
-  let start = t0, prev = t0;
-  for (let i = 1; i < times.length; i++) {
-    if (times[i] - prev > IDLE_GAP_S) {
-      segs.push({ t0: start, t1: prev, idle: false });
-      segs.push({ t0: prev, t1: times[i], idle: true });
-      start = times[i];
-    }
-    prev = times[i];
-  }
-  segs.push({ t0: start, t1: prev, idle: false });
+  const segs = segmentsOf(times);
   const live = segs.filter(s => !s.idle);
   const idleN = segs.length - live.length;
   /* A fortnight of nights would otherwise spend the whole chart on gutters,
@@ -2548,13 +2755,10 @@ const CTX_LAYERS = [
    `mode` is "activity" or "elapsed"; see timeScale. */
 function sessionTimelineSvg(points, spans, sid, W, mode, readout) {
   W = Math.max(W || 860, 320);
-  const padL = 52, padR = 12, padT = 6, axisH = 20;
+  const padL = TL_PAD_L, padR = TL_PAD_R, padT = 6, axisH = 20;
   const rulerH = 16, ctxH = 176;
   const turns = turnsFor(sid, points);
-  const times = [];
-  for (const p of points) times.push(p.t);
-  for (const sp of spans) { times.push(sp.t0); times.push(sp.t1); }
-  times.sort((a, b) => a - b);
+  const times = timelineTimes(points, spans);
   const plotW = W - padL - padR;
   const sc = timeScale(times, padL, plotW, mode);
   const pack = packAgents(spans, sc.px);
@@ -2576,6 +2780,10 @@ function sessionTimelineSvg(points, spans, sid, W, mode, readout) {
      ceiling is drawn at full height and capped, so it reads as off the scale
      rather than as merely tall, and the crosshair still gives the number. */
   const toolCap = toolCeiling(points, toolMax);
+  // One request's bar in the tool lane: two or three pixels on a long
+  // session, so they butt together, and capped so a short one does not draw
+  // a row of slabs. The pointer tracking hit-tests against the same width.
+  const toolBw = Math.max(1.5, Math.min(6, plotW / Math.max(points.length, 1)));
   /* Lanes are separated by a gap and a rule rather than butted together. The
      cost bars used to stand on the context plot's own ceiling line, which
      saved a line and cost the reader the boundary: the two lanes read as one
@@ -2680,7 +2888,7 @@ function sessionTimelineSvg(points, spans, sid, W, mode, readout) {
     svg.append(svgEl("line", { x1: padL, x2: W - padR, y1: y, y2: y,
                                class: i ? "grid-line" : "base-line" }));
     const t = svgEl("text", { x: padL - 6, y: y + 4, "text-anchor": "end",
-                              class: "tick-label" });
+                              class: "tick-label y-gutter" });
     t.textContent = v ? fmtC(v) : "0";
     svg.append(t);
   }
@@ -2777,7 +2985,7 @@ function sessionTimelineSvg(points, spans, sid, W, mode, readout) {
     // One request is two or three pixels on a long session, so the bars are
     // butted together rather than gapped, and capped so a short session does
     // not draw a row of slabs.
-    const bw = Math.max(1.5, Math.min(6, plotW / Math.max(points.length, 1)));
+    const bw = toolBw;
     for (const p of points) {
       const n = p.tools || 0;
       if (!n) continue;
@@ -2911,7 +3119,7 @@ function sessionTimelineSvg(points, spans, sid, W, mode, readout) {
   addTracking(svg, points, spans, sc, readout,
               { W: W, py: py, top: bandTop, bot: bandBot, split: zoneSplit,
                 turns: turns, padL: padL, plotW: plotW, mode: mode,
-                lanes: lanes });
+                lanes: lanes, toolY: toolY, toolH: toolH, toolBw: toolBw });
 
   const axisY = H - 6;
   /* Labels are placed by the box each one would occupy rather than by how
@@ -2939,7 +3147,11 @@ function sessionTimelineSvg(points, spans, sid, W, mode, readout) {
   if (mode === "activity") {
     for (const t of sc.starts) cand.push(t);
   } else {
-    for (let i = 0; i < 4; i++) cand.push(sc.t0 + (sc.t1 - sc.t0) * i / 4);
+    // Four ticks across one view's width, and as many more as the drawing
+    // is wider than that, so a timeline that scrolls is labelled all the
+    // way along rather than at four points spread over its whole length.
+    const nT = Math.max(4, Math.round(plotW / 200));
+    for (let i = 0; i < nT; i++) cand.push(sc.t0 + (sc.t1 - sc.t0) * i / nT);
   }
   // Both ends first, so a session always says when it began and ended however
   // crowded the middle gets; then the working stretches, left to right.
@@ -3001,8 +3213,8 @@ function restReadout(box, points, spans, turns, mode) {
     ["turns", turns.length ? fmtFull(turns.length) : null],
     ["subagents", spans.length ? fmtFull(spans.length) : null],
     ["axis", mode === "activity" ? "activity (idle compressed)" : "elapsed"],
-  ], "Point at the top band for a whole prompt; at the context, tool or " +
-     "subagent lanes for one request.");
+  ], "Point at the top band for a whole prompt, at the context lane for one " +
+     "request, at a tool bar for its calls, or at a subagent bar for its run.");
 }
 
 /* Which subagents were running at an instant, and which were launched inside
@@ -3125,6 +3337,79 @@ function addTracking(svg, points, spans, sc, readout, geo) {
     ], notes.join(" · "), "ro-intra");
   };
 
+  /* ---- the tool calls under the pointer, in the tool lane
+     The requests whose bars the pointer is actually over. On a long session
+     bars are a pixel or two wide and several share the pointer's column, so
+     all of them are reported together - what the reader sees as one bar is
+     reported as one bar. The first and last pick the crosshair and say the
+     window: a request's calls are the ones made since the request before it,
+     so the window opens at that earlier request, not at the first bar. */
+  const toolsNear = (x) => {
+    const reach = Math.max(geo.toolBw / 2, 3);
+    const out = [];
+    let i = nearest(x);
+    while (i > 0 && xs[i - 1] >= x - reach) i--;
+    for (; i < xs.length && xs[i] <= x + reach; i++)
+      if (points[i].tools && Math.abs(xs[i] - x) <= reach) out.push(i);
+    return out;
+  };
+  const fmtMs = (ms) => ms == null ? null
+    : ms < 1000 ? Math.round(ms) + "ms"
+    : ms < 60000 ? (ms / 1000).toFixed(1) + "s"
+    : fmtDur(Math.round(ms / 1000));
+  const TOOL_FIELDS_MAX = 8;
+  const showTools = (idx) => {
+    hot.setAttribute("visibility", "hidden");
+    // The crosshair on the busiest of them, which is the bar most likely to
+    // be the one the reader is looking at.
+    let at = idx[0];
+    for (const i of idx) if (points[i].tools > points[at].tools) at = i;
+    xh.setAttribute("visibility", "visible");
+    line.setAttribute("x1", xs[at]);
+    line.setAttribute("x2", xs[at]);
+    dot.setAttribute("cx", xs[at]);
+    dot.setAttribute("cy", geo.py(points[at].ctx || 0));
+    const byName = new Map();
+    let n = 0, err = 0, ms = null, bytes = null;
+    for (const i of idx) {
+      for (const a of points[i].tl) {
+        let g = byName.get(a.name);
+        if (!g) byName.set(a.name, g = { n: 0, err: 0 });
+        g.n += a.n;
+        g.err += a.err;
+        if (a.ms != null) ms = (ms || 0) + a.ms;
+        if (a.bytes != null) bytes = (bytes || 0) + a.bytes;
+      }
+      n += points[i].tools;
+      err += points[i].terr || 0;
+    }
+    const first = idx[0], last = idx[idx.length - 1];
+    const from = first > 0 && points[first - 1].session === points[first].session
+      ? points[first - 1].t : null;
+    const t = turnAt(last);
+    const names = [...byName.entries()]
+      .sort((a, b) => b[1].n - a[1].n || (a[0] < b[0] ? -1 : 1));
+    const pairs = [
+      ["calls", fmtFull(n) + (err ? " (" + fmtFull(err) + " failed)" : "")],
+      ["run time", fmtMs(ms)],
+      ["results", bytes != null ? fmtBytes(bytes) : null],
+    ];
+    for (const [name, g] of names.slice(0, TOOL_FIELDS_MAX))
+      pairs.push([name, fmtFull(g.n) + (g.err ? " (" + g.err + " failed)" : "")]);
+    if (names.length > TOOL_FIELDS_MAX)
+      pairs.push(["+" + (names.length - TOOL_FIELDS_MAX) + " more",
+                  fmtFull(names.slice(TOOL_FIELDS_MAX)
+                    .reduce((s, e) => s + e[1].n, 0))]);
+    const line2 =
+      (from != null ? "Called between " + hhmm(from * 1000) + " and "
+                    : "Called before ") + hhmm(points[last].t * 1000) +
+      (idx.length > 1 ? ", " + idx.length + " requests' worth" : "") +
+      "; the results went back with the request under the crosshair.";
+    setReadout(readout, "Tool calls · " + dayTime(points[last].t) +
+                        (t ? " · in turn " + t.n : ""),
+               pairs, line2, "ro-intra");
+  };
+
   // ---- one subagent, when the pointer is actually on its bar
   const showSpan = (sp) => {
     xh.setAttribute("visibility", "hidden");
@@ -3161,7 +3446,16 @@ function addTracking(svg, points, spans, sc, readout, geo) {
       if (t) showTurn(t); else clear();
       return;
     }
-    if (points.length) showPoint(nearest(pt.x));
+    if (!points.length) return;
+    // The tool lane, and half the gap either side of it: a bar the pointer
+    // is over reports its calls; a stretch of the lane with no bar under the
+    // pointer falls through to the request, as it did before.
+    if (geo.toolH && pt.y >= geo.toolY - LANE_GAP / 2 &&
+        pt.y <= geo.toolY + geo.toolH + LANE_GAP / 2) {
+      const idx = toolsNear(pt.x);
+      if (idx.length) { showTools(idx); return; }
+    }
+    showPoint(nearest(pt.x));
   });
   svg.addEventListener("mouseleave", clear);
   // Keyboard reaches the same two states: a focused turn column reports its
@@ -3326,6 +3620,15 @@ function renderErrorsTile(rs) {
   const apiErr = (DATA.errors && DATA.errors.api) || 0;
   const bits = [calls ? fmtPct(100 * errs / calls) + " of tool calls" : "no tool calls"];
   if (apiErr) bits.push(fmtFull(apiErr) + " API error" + (apiErr === 1 ? "" : "s"));
+  /* Turns that ended badly without an API error - a failed Stop hook, a
+     refusal, retries given up on. These are per prompt, so unlike the API
+     count they follow the filters. */
+  const fails = new Map();
+  for (const r of rs) for (const [k, n] of (r.fails || NONE))
+    fails.set(k, (fails.get(k) || 0) + n);
+  for (const [k, n] of [...fails].sort((a, b) => b[1] - a[1]))
+    bits.push(fmtFull(n) + " " + (FAIL_LABEL[k] || k) +
+              (n === 1 || k === "retries_exhausted" ? "" : "s"));
   hint.textContent = bits.join(" · ");
 }
 
@@ -3356,8 +3659,18 @@ function renderOverheadTile() {
   if (!oh || !oh.by_model || !oh.by_model.length) { tile.hidden = true; return; }
   tile.hidden = false;
   $("t-overhead").textContent = fmtUsd(oh.usd || 0);
+  /* The CLI's own side requests - titles, summaries, suggestions, the web
+     helpers - and plugin model calls. Already inside every cost figure on
+     the page; this only says how much of it they were. */
+  const side = DATA.side || {};
+  const extra = [];
+  if (side.side > 0) extra.push(fmtUsd(side.side) + " side requests");
+  if (side.plugin > 0) extra.push(fmtUsd(side.plugin) + " plugin model calls");
   $("t-overhead-h").textContent = fmtC(oh.tokens || 0) +
-    " tokens · tool-use system prompt per request";
+    " tokens · tool-use system prompt per request" +
+    (extra.length ? " · " + extra.join(" · ") : "");
+  $("t-overhead").title = (side.by_source || []).map(
+    ([qs, , n, usd]) => qs + ": " + fmtUsd(usd) + " (" + fmtFull(n) + ")").join("\n");
 }
 
 /* Claude Code's own /insights report describes the account, not this
@@ -3369,28 +3682,78 @@ function renderInsightsLink() {
   a.href = DATA.insights_report;
 }
 
-/* "list", "contracted" or "mixed" pricing, next to the cost tile it explains. */
+/* "list", "contracted" or "mixed" pricing, next to the cost tile it explains.
+   A managed modelPricing (the organisation's contracted rates, set in Claude
+   Code's managed settings) means the CLI bills at those rates and every
+   estimate here uses them too, so the badge says contracted even before any
+   telemetry has declared a basis - but it does not paper over a "mixed". */
 function renderCostBasisBadge() {
   const badge = $("cost-basis-badge");
   const basis = DATA.cost_basis;
-  if (!basis) { badge.hidden = true; return; }
+  const managed = DATA.managed_pricing;
+  if (!basis && !managed) { badge.hidden = true; return; }
   badge.hidden = false;
-  badge.textContent = basis === "list" ? "list prices"
-                     : basis === "contracted" ? "contracted rates" : "mixed";
+  badge.textContent = basis === "mixed" ? "mixed"
+                     : managed || basis === "contracted" ? "contracted rates"
+                     : "list prices";
+  badge.title = managed
+    ? "Estimates use the managed modelPricing rates" +
+      (Array.isArray(managed) ? " (" + managed.join(", ") + ")" : "") +
+      ", the same rates Claude Code bills at"
+    : "";
 }
 
 /* ---------- sessions table ---------- */
 const sessName = (s) => s.title || s.first_prompt_text || s.id;
-const SESSCOLS = [
+/* sessions.entrypoint: which surface the session was driven from. */
+const ENTRY_LABEL = { cli: "CLI", "sdk-cli": "Agent SDK", "sdk-ts": "Agent SDK",
+  "sdk-py": "Agent SDK", "claude-vscode": "VS Code", "claude-jetbrains": "JetBrains",
+  "claude-desktop": "Desktop", remote: "Remote", remote_desktop: "Remote (Desktop)",
+  remote_mobile: "Remote (mobile)", "claude-in-slack": "Slack",
+  "local-agent": "Cowork", "claude-web": "Web" };
+const entryLabel = (e) => e ? (ENTRY_LABEL[e] || e) : "";
+/* sessions.derived_via: how a session came from its parent (the CLI's
+   own words: clear / compact / fork / resume / subprocess). */
+const VIA_LABEL = { fork: "forked from", compact: "continued from",
+                    resume: "resumed from", clear: "cleared from",
+                    subprocess: "started by" };
+const VIA_PILL = { fork: "fork", subprocess: "spawned" };
+const SKIND_LABEL = { bg: "background", background: "background" };
+/* What the "Claude Code $" figure is, wherever it is shown. */
+const CLI_COST_NOTE = "At least: Claude Code's own running total for the " +
+  "whole session, subagents included, as of the last run that wrote one - " +
+  "a run that ended without writing it is missing, so it can only be low.";
+const CLI_PART_NOTE = " It also priced a model it had no rate for at a " +
+  "fallback rate, so that part is its guess, not a measurement.";
+const WS_GAP_NOTE = "This session used WebSearch, whose own model requests " +
+  "are never written to the transcript; Claude Code counts them and this " +
+  "page's estimate cannot, which is the likely reason its figure is higher.";
+/* "≥" always: the figure is a floor. "~" as well when part of it is the
+   CLI's fallback guess. */
+const fmtCli = (s) => "≥" + fmtCost(s.cli_cost, !!s.cli_part);
+const SESSCOLS_ALL = [
   { k: "title", label: "Session", val: s => sessName(s).toLowerCase(),
     cell: s => { const td = el("td", "prompt");
-                 td.append(el("div", "txt", sessName(s)));
+                 const txt = el("div", "txt", sessName(s));
+                 /* A background session and a fork announce themselves at
+                    the front of the name; the detail panel says more. */
+                 if (s.skind) txt.prepend(el("span", "pill pk",
+                                             SKIND_LABEL[s.skind] || s.skind));
+                 if (s.parent) txt.prepend(el("span", "pill pk",
+                   VIA_PILL[s.via] || "continued"));
+                 td.append(txt);
                  // The name is clamped to two lines and does not un-clamp on
                  // open (see the CSS), so the tooltip is where the whole of
                  // it lives. The id is a row in the detail panel.
                  td.title = sessName(s); return td; } },
   { k: "project", label: "Project", val: s => projLabel(s.project),
     cell: s => el("td", "muted proj", projLabel(s.project)) },
+  { k: "entry", label: "Surface", val: s => entryLabel(s.entry),
+    cell: s => { const td = el("td", "muted", entryLabel(s.entry) || "–");
+                 if (s.entry) td.title = s.entry; return td; } },
+  /* Shown only when the payload holds more than one account (see below). */
+  { k: "account", label: "Account", val: s => s.account || "",
+    cell: s => el("td", "muted", s.account || "–"), multiAccount: true },
   { k: "start", label: "Start", val: s => tsMs(s.start),
     cell: s => { const td = el("td", null,
                    fmtStamp(s.start) || "–");
@@ -3403,6 +3766,18 @@ const SESSCOLS = [
     cell: s => numCell(fmtFull(s.calls)) },
   { k: "cost", label: "Cost", num: true, val: s => s.cost,
     cell: s => numCell(fmtCost(s.cost, s.est)) },
+  /* Claude Code's own measured total for the whole session, from the
+     transcript's cost-state record - not this page's estimate. It covers
+     every request the session made, including prompts not on this page, and
+     models this project cannot price. */
+  { k: "cli_cost", label: "Claude Code $", num: true, val: s => s.cli_cost ?? -1,
+    cell: s => {
+      if (s.cli_cost == null) return numCell("–", "No cost-state record for this session");
+      /* cli_part: Claude Code had no rate for some model and used a fallback,
+         so part of its figure is its own estimate - "~", as everywhere. */
+      return numCell(fmtCli(s), CLI_COST_NOTE +
+        (s.cli_part ? CLI_PART_NOTE : "") + (s.ws_gap ? " " + WS_GAP_NOTE : ""));
+    } },
   { k: "hit", label: "Cache hit %", num: true, val: s => s.hit || 0,
     cell: s => numCell(fmtPct(100 * (s.hit || 0))) },
   { k: "misses", label: "Misses", num: true, val: s => s.misses || 0,
@@ -3411,12 +3786,7 @@ const SESSCOLS = [
     cell: s => numCell(s.miss_cost ? fmtUsd(s.miss_cost) : "–") },
   { k: "models", label: "Models", val: s => (s.models || []).length,
     cell: s => { const td = el("td");
-                 for (const m of (s.models || [])) {
-                   const pill = el("span", "pill");
-                   pill.append(el("span", "dot"),
-                               document.createTextNode(shortModel(m)));
-                   td.append(pill);
-                 }
+                 for (const m of (s.models || [])) td.append(modelPill(m));
                  if (!(s.models || []).length) td.textContent = "–";
                  return td; } },
   { k: "switches", label: "Switches", num: true, val: s => s.switches || 0,
@@ -3435,6 +3805,8 @@ const SESSCOLS = [
                            s.subagent_ttl + " time to live";
                  td.append(p); return td; } },
 ];
+const MULTI_ACCOUNT = new Set(sessions.map(s => s.account).filter(Boolean)).size > 1;
+const SESSCOLS = SESSCOLS_ALL.filter(c => !c.multiAccount || MULTI_ACCOUNT);
 const SESSCOL_BY_KEY = Object.assign(Object.create(null),
                                      Object.fromEntries(SESSCOLS.map(c => [c.k, c])));
 /* Per-column pixel widths for the fixed table layout below - everything
@@ -3442,8 +3814,9 @@ const SESSCOL_BY_KEY = Object.assign(Object.create(null),
    whatever space the others leave it. table-layout: fixed reads these from
    a <colgroup>, not from cell content, which is what makes a stable prompt
    text width possible without measuring anything. */
-const SESS_COL_WIDTH = { project: 130, start: 150, dur: 90, prompts: 90,
-  calls: 90, cost: 90, hit: 100, misses: 80, miss_cost: 100, models: 170,
+const SESS_COL_WIDTH = { project: 130, entry: 100, account: 90, start: 150,
+  dur: 90, prompts: 90, calls: 90, cost: 90, cli_cost: 120, hit: 100,
+  misses: 80, miss_cost: 100, models: 170,
   switches: 90, compactions: 110, peak_ctx: 110, subagent_ttl: 120 };
 /* content-visibility (see the CSS) is what makes a row cap mostly about
    memory rather than render cost, so this is generous: high enough that a
@@ -3652,10 +4025,41 @@ function toggleSessionDetail(tr, s) {
        the container is idempotent: the next draw measures the cap and gets
        the same answer once the line above has lifted it. */
     if (w > 0) plot.style.maxWidth = w + "px";
+    /* Where the reader had scrolled to, as a share of the drawing, so a
+       resize or an axis switch - both of which change the drawing's width -
+       lands on the same stretch of the session rather than back at its
+       start. */
+    const old = plot.querySelector(".tl-scroll");
+    const frac = old && old.scrollWidth > old.clientWidth
+      ? old.scrollLeft / (old.scrollWidth - old.clientWidth) : 0;
+    const fullW = timelineWidth(points, spans, w, state.ctxAxis);
     const readout = el("div", "tl-readout");
-    plot.replaceChildren(
-      sessionTimelineSvg(points, spans, s.id, w, state.ctxAxis, readout),
-      readout, ctxLegend(points, spans, state.ctxAxis));
+    const svg = sessionTimelineSvg(points, spans, s.id, fullW, state.ctxAxis,
+                                   readout);
+    if (fullW <= Math.max(w || 860, 320)) {
+      plot.replaceChildren(svg, readout,
+                           ctxLegend(points, spans, state.ctxAxis));
+      return;
+    }
+    /* Wider than the view: the drawing scrolls inside .tl-scroll at its own
+       pixel width (the CSS width:100% that fits a short session would
+       squeeze it straight back), and the readout and legend stay put under
+       it. The y axis and lane captions are copied into a gutter pinned over
+       the left edge, so the scale is still there 40 hours in. */
+    svg.style.width = fullW + "px";
+    const sc = el("div", "tl-scroll");
+    sc.append(svg);
+    const gut = svgEl("svg", { width: TL_PAD_L, height: svg.getAttribute("height"),
+                               "aria-hidden": "true" });
+    for (const n of svg.querySelectorAll(".y-gutter, .lane-label"))
+      gut.append(n.cloneNode(true));
+    const pin = el("div", "tl-gutter");
+    pin.append(gut);
+    const frame = el("div", "tl-frame");
+    frame.append(sc, pin);
+    plot.replaceChildren(frame, readout,
+                         ctxLegend(points, spans, state.ctxAxis));
+    if (frac > 0) sc.scrollLeft = frac * (sc.scrollWidth - sc.clientWidth);
   };
   box.append(secC);
 
@@ -3736,9 +4140,58 @@ function toggleSessionDetail(tr, s) {
     at.append(row);
   };
   addRow("Id", s.id);
+  if (s.entry) addRow("Surface", entryLabel(s.entry));
+  if (s.skind) addRow("Kind", SKIND_LABEL[s.skind] || s.skind);
+  if (s.account) addRow("Account", s.account);
   addRow("Effort", s.effort || "–");
   addRow("Ended", fmtStamp(s.end) || "–");
   addRow("Output", fmtFull(s.out));
+  addRow("Cost (this page)", fmtCost(s.cost, s.est));
+  if (s.cli_cost != null) {
+    /* Two different measurements, side by side and labelled: the estimate
+       covers the prompts on this page; Claude Code's figure covers the
+       session as the CLI ran it. */
+    addRow("Claude Code's own figure", "at least " +
+           fmtCost(s.cli_cost, !!s.cli_part) +
+           (s.cli_part ? " (part at a fallback rate)" : ""));
+    at.lastChild.title = CLI_COST_NOTE + (s.cli_part ? CLI_PART_NOTE : "");
+    if (s.ws_gap) addRow("Why it is higher", WS_GAP_NOTE);
+  }
+  if (s.hooks || s.hook_err)
+    addRow("Stop hooks", fmtFull(s.hooks || 0) + " run" +
+           (s.hook_err ? " · " + fmtFull(s.hook_err) + " failed" : ""));
+  if (s.parent) {
+    const p = sessById.get(s.parent);
+    const tdL = el("td");
+    tdL.append(document.createTextNode((VIA_LABEL[s.via] || "derived from") + " "));
+    if (p) {
+      const b = el("button", "btn", sessName(p).slice(0, 50));
+      b.type = "button";
+      b.title = p.id;
+      b.addEventListener("click", (e) => { e.stopPropagation(); setSessionFilter(p.id); });
+      tdL.append(b);
+    } else {
+      tdL.append(el("span", "muted", s.parent.slice(0, 8)));
+      tdL.title = s.parent + " (not in this payload)";
+    }
+    const row = el("tr");
+    row.append(el("th", null, "Lineage"), tdL);
+    at.append(row);
+  }
+  if ((s.prs || NONE).length) {
+    /* Pull requests the session opened or worked on. The build keeps only
+       http(s) URLs, so nothing here can be a javascript: link. */
+    const tdP = el("td");
+    for (const [url, label] of s.prs) {
+      const a = el("a", null, label);
+      a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      a.addEventListener("click", (e) => e.stopPropagation());
+      tdP.append(a, document.createTextNode(" "));
+    }
+    const row = el("tr");
+    row.append(el("th", null, "Pull requests"), tdP);
+    at.append(row);
+  }
   secA.append(at);
   const show = el("button", "btn", "Show prompts");
   show.type = "button";
@@ -3801,6 +4254,22 @@ const fmtLines = (r) => {
   return "+" + fmtC(r.ladd) + " −" + fmtC(r.lrem);
 };
 const toolN = (r) => r.tools.reduce((a, t) => a + t[1], 0);
+/* prompts.kind, for a prompt no person typed. A scheduled or /loop run, a
+   background job or a teammate is the harness speaking on someone's behalf,
+   and reads very differently from something typed - so it is labelled, never
+   left to pass as a human prompt. */
+const PKIND_LABEL = { command: "command", "task-notification": "agent report",
+  coordinator: "coordinator", loop: "loop", scheduled: "scheduled",
+  team: "teammate", background: "background", other: "other source" };
+const pkindLabel = (k) => PKIND_LABEL[k] || k;
+function pkindPill(k) {
+  const p = el("span", "pill pk", pkindLabel(k));
+  p.title = "Not typed by a person: " + pkindLabel(k) + " (" + k + ")";
+  return p;
+}
+const FAIL_LABEL = { stop_failure: "stop-hook failure", refusal: "refusal",
+                     retries_exhausted: "retries exhausted" };
+const failsN = (r) => (r.fails || NONE).reduce((a, f) => a + f[1], 0);
 const lineN = (r) => (r.ladd || 0) + (r.lrem || 0);
 // derived per-prompt rates: over THIS prompt's own duration/volume
 // (the chart's versions of these are per day). Guards avoid silly spikes.
@@ -3827,17 +4296,17 @@ const COLCAT = [
   { k: "title", label: "Session", val: r => r.title || "",
     cell: r => el("td", "muted", r.title || "–") },
   { k: "text", label: "Prompt", def: true, val: r => r.text,
-    cell: r => { const td = el("td", "prompt"); td.append(el("div", "txt", r.text || "(empty)")); return td; } },
+    cell: r => { const td = el("td", "prompt");
+                 const txt = el("div", "txt", r.text || "(empty)");
+                 if (r.pkind) txt.prepend(pkindPill(r.pkind));
+                 td.append(txt); return td; } },
   { k: "models", label: "Models", def: true, val: r => r.models.length,
     cell: r => {
       const td = el("td");
-      for (const m of r.models) {
-        const pill = el("span", "pill");
-        pill.append(el("span", "dot"), document.createTextNode(shortModel(m.model)));
+      for (const m of r.models)
         // toLocaleString is not cheap and the counts never change
-        pill.title = m._t || (m._t = `${m.calls} calls · ${fmtFull(m.out)} out`);
-        td.append(pill);
-      }
+        td.append(modelPill(m.model,
+          m._t || (m._t = `${m.calls} calls · ${fmtFull(m.out)} out`)));
       return td;
     } },
   { k: "inp", label: "Input", num: true, def: true, val: r => r.inp,
@@ -4035,6 +4504,27 @@ function renderHead() {
   }
 }
 
+/* Retired models, and ones with a retirement announced: {model: [status,
+   date]} from pricing.status() / retired_on(). Said wherever a model is
+   named, so a line that stops on a chart has its explanation beside it. */
+const MODEL_STATUS = DATA.model_status || {};
+function modelNote(m) {
+  const st = MODEL_STATUS[m];
+  if (!st) return "";
+  return st[0] === "retired" ? "retired" + (st[1] ? " " + st[1] : "")
+                             : "retiring " + st[1];
+}
+/* A model pill: dot + short name, dashed and hollow when retired. */
+function modelPill(m, title) {
+  const pill = el("span", "pill");
+  pill.append(el("span", "dot"), document.createTextNode(shortModel(m)));
+  const st = MODEL_STATUS[m];
+  if (st) pill.classList.add(st[0] === "retired" ? "m-retired" : "m-retiring");
+  const note = modelNote(m);
+  const t = [title, note].filter(Boolean).join(" · ");
+  if (t) pill.title = t;
+  return pill;
+}
 const SHORT_MODEL = new Map();
 function shortModel(m) {
   let s = SHORT_MODEL.get(m);
@@ -4519,7 +5009,10 @@ function toggleDetail(tr, r) {
   mt.append(hr);
   for (const m of r.models) {
     const row = el("tr");
-    row.append(el("td", null, shortModel(m.model)));
+    const tdM = el("td", null, shortModel(m.model));
+    const note = modelNote(m.model);
+    if (note) tdM.append(el("span", "muted", " · " + note));
+    row.append(tdM);
     for (const v of [fmtFull(m.calls), fmtFull(m.in), fmtFull(m.out), fmtFull(m.cr), fmtFull(m.cw)])
       row.append(el("td", "num", v));
     row.append(el("td", "num", fmtCost(m.cost, r.est)));
@@ -4621,7 +5114,48 @@ function toggleDetail(tr, r) {
   addX("Max-token stops", r.max_tokens_stops ? fmtFull(r.max_tokens_stops) : "–");
   addX("Web searches", r.web_searches ? fmtFull(r.web_searches) : "–");
   addX("Peak context", r.peak_ctx ? fmtC(r.peak_ctx) : "–");
+  /* The CLI's own turn timer, beside the request span "Time to done" shows:
+     it runs from the prompt to the end of the turn, waits included. */
+  if (r.turn_ms != null) addX("Turn time (Claude Code)", fmtDur(Math.round(r.turn_ms / 1000)));
+  if (r.pkind) addX("Spoken by", pkindLabel(r.pkind));
+  if ((r.folded || NONE).length)
+    addX("Folded in", r.folded.map(([k, n]) => n + " " + pkindLabel(k)).join(", "));
+  for (const [k, n] of (r.fails || NONE)) addX(FAIL_LABEL[k] || k, fmtFull(n));
   secX.append(xt); box.append(secX);
+
+  /* What the requests did besides spend tokens: a model other than the one
+     asked for, time spent thinking, server-side iterations, an advisor. */
+  const q = r.rq;
+  if (q) {
+    const secQ = el("div");
+    secQ.append(el("h3", null, "Requests"));
+    const qt = el("table");
+    const addQ = (k, v) => { const row = el("tr");
+                             row.append(el("th", null, k), el("td", null, v));
+                             qt.append(row); };
+    for (const [asked, got, n] of q.sub)
+      addQ("Asked for " + asked, "served by " + shortModel(got) + " · " +
+           fmtFull(n) + " request" + (n === 1 ? "" : "s"));
+    if (q.think_ms) addQ("Thinking time", fmtDur(Math.round(q.think_ms / 1000)));
+    if (q.iter_n) addQ("Multi-iteration", fmtFull(q.iter_n) + " request" +
+                       (q.iter_n === 1 ? "" : "s") + ", up to " + q.iter_max);
+    if (q.adv.length) addQ("Advisor (configured)", q.adv.map(shortModel).join(", "));
+    secQ.append(qt); box.append(secQ);
+  }
+
+  /* Cost by what drove the request. Overlapping dimensions, so no total. */
+  if ((r.attr || NONE).length) {
+    const secD = el("div");
+    secD.append(el("h3", null, "Cost by skill, plugin, MCP"));
+    const dt = el("table");
+    for (const [dim, name, usd] of r.attr) {
+      const row = el("tr");
+      row.append(el("td", "muted", ATTR_LABEL[dim] || dim), el("td", null, name),
+                 el("td", "num", fmtCost(usd, r.est)));
+      dt.append(row);
+    }
+    secD.append(dt); box.append(secD);
+  }
 
   if (r.conv) {
     const secL = el("div");
@@ -4646,13 +5180,26 @@ function renderNotice() {
      This used to be a stderr warning only - invisible under the receiver,
      which runs without a console - so a Bedrock user saw a confident $0.00
      and nothing else. */
-  const up = DATA.unpriced || [];
-  if (up.length) {
-    const names = up.map(u => u.model + (u.provider ? ` (${u.provider})` : ""));
-    bits.push(`${up.length} model${up.length > 1 ? "s have" : " has"} no ` +
-              `price entry and ${up.length > 1 ? "are" : "is"} counted as ` +
-              `$0.00: ${names.join(", ")}. Add rates in pricing.local.json.`);
-  }
+  /* A model whose every uncosted request was given a share of Claude Code's
+     own figure (cli_filled; the build's own notice says so) is not "counted
+     as $0.00" any more, so it is left out of this sentence. */
+  const upAll = (DATA.unpriced || []).filter(u => !(u.filled > 0 && !u.uncosted));
+  /* `uncosted` says how many of a model's requests really are at $0.00; a
+     model whose requests all carried the CLI's own cost is not, it only has
+     no cost breakdown. A payload from before the field existed has no
+     `uncosted` and keeps the old, cautious wording. */
+  const zero = upAll.filter(u => u.uncosted == null || u.uncosted > 0);
+  const nosplit = upAll.filter(u => u.uncosted === 0);
+  const nameOf = u => u.model + (u.provider ? ` (${u.provider})` : "");
+  if (zero.length)
+    bits.push(`${zero.length} model${zero.length > 1 ? "s have" : " has"} no ` +
+              `price entry and ${zero.length > 1 ? "are" : "is"} counted as ` +
+              `$0.00: ${zero.map(nameOf).join(", ")}. Add rates in pricing.local.json.`);
+  if (nosplit.length)
+    bits.push(`${nosplit.length} model${nosplit.length > 1 ? "s have" : " has"} ` +
+              `no price entry; ${nosplit.length > 1 ? "their" : "its"} cost is ` +
+              `Claude Code's own reported figure, with no cache/output ` +
+              `breakdown: ${nosplit.map(nameOf).join(", ")}.`);
   if (DATA.truncated)
     bits.push(`Showing the newest ${fmtFull(DATA.rows.length)} of ` +
               `${fmtFull(DATA.total_rows)} prompts. Rebuild with ` +
@@ -4764,8 +5311,16 @@ function saveView() {
     const open = { p: [], s: [], g: [], more: !$("more-filters").hidden };
     for (const tr of $("tbl-body").querySelectorAll("tr.data-row.open"))
       if (tr.__row) open.p.push(promptKey(tr.__row));
-    for (const tr of $("sess-body").querySelectorAll("tr.sess-row.open"))
-      if (tr.__sess) open.s.push(tr.__sess.id);
+    for (const tr of $("sess-body").querySelectorAll("tr.sess-row.open")) {
+      if (!tr.__sess) continue;
+      open.s.push(tr.__sess.id);
+      // How far along a scrolling timeline the reader was, as a share of it.
+      const sc = tr.nextElementSibling &&
+                 tr.nextElementSibling.querySelector(".tl-scroll");
+      if (sc && sc.scrollWidth > sc.clientWidth && sc.scrollLeft > 0)
+        (open.x = open.x || {})[tr.__sess.id] =
+          sc.scrollLeft / (sc.scrollWidth - sc.clientWidth);
+    }
     for (const tr of $("tbl-body").querySelectorAll("tr.group-row"))
       if (tr.__group != null && tr.getAttribute("aria-expanded") === "false")
         open.g.push(tr.__group);
@@ -4787,10 +5342,16 @@ function restoreView() {
     if (p.size)
       for (const tr of [...$("tbl-body").querySelectorAll("tr.data-row")])
         if (tr.__row && p.has(promptKey(tr.__row))) toggleDetail(tr, tr.__row);
+    const xs = o.x && typeof o.x === "object" ? o.x : {};
     if (ss.size)
       for (const tr of [...$("sess-body").querySelectorAll("tr.sess-row")])
-        if (tr.__sess && ss.has(String(tr.__sess.id)))
+        if (tr.__sess && ss.has(String(tr.__sess.id))) {
           toggleSessionDetail(tr, tr.__sess);
+          const f = +xs[tr.__sess.id];
+          const sc = f > 0 && tr.nextElementSibling &&
+                     tr.nextElementSibling.querySelector(".tl-scroll");
+          if (sc) sc.scrollLeft = Math.min(f, 1) * (sc.scrollWidth - sc.clientWidth);
+        }
     if (g.size)
       for (const tr of [...$("tbl-body").querySelectorAll("tr.group-row")])
         if (g.has(tr.__group) && tr.__collapse) tr.__collapse();

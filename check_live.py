@@ -6,6 +6,7 @@ on a column that exists usually means the CLI is older than the attribute, or
 that OTEL_LOG_TOOL_DETAILS is off for the ones it gates.
 """
 import argparse
+import os
 
 import db
 
@@ -31,6 +32,30 @@ def ascii_only(value):
     to work out why telemetry looked wrong.
     """
     return str(value).encode("ascii", "replace").decode("ascii")
+
+
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "receiver.log")
+
+
+def rejections(log_path, keep=3):
+    """(415 lines, 400 lines) from receiver.log, newest last, `keep` each.
+
+    A 415 means the sender used a content type the receiver does not accept,
+    a 400 that it sent a body that would not decode. Both used to drop the
+    sender's telemetry with nothing on screen but a log line; this puts them
+    next to the fill rates, where someone wondering why nothing arrived
+    is already looking. Returns (None, None) when there is no log to read.
+    """
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None, None
+    r415 = [l for l in lines if "rejected POST" in l and "content type" in l]
+    r400 = [l for l in lines if "rejected POST" in l
+            and ("unreadable" in l or "bad gzip" in l or "not an OTLP" in l)]
+    return r415, r400
 
 
 def columns(con, table):
@@ -67,6 +92,9 @@ def main(argv=None):
     ap.add_argument("--recent", type=int, default=200, metavar="N",
                     help="newest rows the fill rates are measured over "
                          "(default 200)")
+    ap.add_argument("--log", metavar="PATH", default=LOG_PATH,
+                    help="receiver.log to scan for rejected requests "
+                         "(default: next to this script)")
     args = ap.parse_args(argv)
 
     path = db.resolve_path(args.db)
@@ -124,6 +152,19 @@ def _report(con, path, args):
             """SELECT tool_use_id, tool_name, source FROM tool_calls
                WHERE source='otel' ORDER BY ts DESC LIMIT ?""", (args.limit,)):
         print("TOOL:", ascii_only(r))
+
+    r415, r400 = rejections(args.log)
+    print("")
+    if r415 is None:
+        print("receiver.log: not found at %s" % ascii_only(args.log))
+    else:
+        print("receiver.log: %d rejected for content type (415), %d for an "
+              "unreadable body (400)" % (len(r415), len(r400)))
+        for line in (r415[-3:] + r400[-3:]):
+            print("  " + ascii_only(line)[:200])
+        if r415:
+            print("  A 415 means a sender is using a content type this "
+                  "receiver does not accept; its telemetry is being dropped.")
 
 
 if __name__ == "__main__":

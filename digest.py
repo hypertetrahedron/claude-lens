@@ -295,11 +295,17 @@ def build_digest(now=None, db_path=None):
                   fmt_cost(s["cost"], s["est"])]
                  for s in sorted(sessions, key=lambda s: -s["cost"])[:10]]
 
+    # Turns that ended badly without an API error, by kind (session_events).
+    fails = week_errors.get("turn_fails") or {}
+    fail_words = {"stop_failure": "stop-hook failures", "refusal": "refusals",
+                  "retries_exhausted": "turns that ran out of retries"}
+    fail_text = "".join(f"; {n:,} {fail_words.get(k, k)}"
+                        for k, n in sorted(fails.items()) if n)
     reliability = (
         f"{tool_errors:,} of {tool_calls:,} tool calls failed"
         + (f" ({tool_errors / tool_calls * 100:.1f}%)" if tool_calls else "")
-        + f"; {api_errors:,} API errors; {truncations:,} responses hit the "
-          "output-token ceiling and had to be continued.")
+        + f"; {api_errors:,} API errors{fail_text}; {truncations:,} responses "
+          "hit the output-token ceiling and had to be continued.")
 
     # only worth a section when more than one product is in play
     by_product = ("<h2>By product</h2>" + table(

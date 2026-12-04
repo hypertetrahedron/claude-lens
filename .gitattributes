@@ -1,2 +1,6 @@
 # the shell script must keep LF endings even on Windows checkouts
 *.sh text eol=lf
+# PowerShell 5.1 reads a script without a BOM as the ANSI code page, and CRLF keeps its line numbers honest in error messages
+*.ps1 text eol=crlf
+# cmd.exe misreads LF-only batch files (labels and GOTO can fail to match across a buffer boundary)
+*.cmd text eol=crlf

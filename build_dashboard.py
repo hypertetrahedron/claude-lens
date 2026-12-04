@@ -6,9 +6,11 @@ stats, and subagent attribution. All filtering/summarizing happens client-side
 in the template. `collect()` is shared with digest.py.
 """
 import argparse
+import hashlib
 import heapq
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -19,6 +21,14 @@ import db
 import pricing
 import report_index
 import sources
+
+# prompts.kind for a prompt a person typed; every other kind is the harness
+# speaking on someone's behalf (see collect()).
+HUMAN_KIND = "human"
+# sessions.session_kind for a session that ran in the background, and the
+# pkind its otherwise-human prompts are shown with.
+BACKGROUND_SESSION_KINDS = ("bg",)
+BACKGROUND_KIND = "background"
 
 # Product a row came from, used by the dashboard's product selector.
 CODE_KIND = "code"
@@ -82,6 +92,54 @@ MAIN_QUERY_SOURCES = db.MAIN_QUERY_SOURCES
 MAIN_QS_SQL = db.MAIN_QS_SQL
 SUBAGENT_QS_SQL = db.SUBAGENT_QS_SQL
 is_subagent_qs = db.is_subagent_qs
+
+PLUGIN_QUERY_SOURCES = db.PLUGIN_QUERY_SOURCES
+qs_group = db.qs_group
+
+
+# session_events kinds that end a turn badly without being an API error: a
+# Stop hook that failed, a refusal, and a request the CLI gave up retrying.
+# They count in the errors tile beside the API errors, per prompt.
+TURN_FAILURE_KINDS = ("stop_failure", "refusal", "retries_exhausted")
+TURN_KIND = "turn"                      # value = the turn's wall time, ms
+HOOK_KINDS = ("stop_hooks", "hook_error")
+RETENTION_SWEEP_KIND = "retention_sweep"
+
+# The cache-miss cause "the request's shape changed": the CLI hashes the
+# cacheable part of each request (system prompt, tool list) and a different
+# hash from the previous main-thread request means the prefix the cache held
+# no longer matches. Behind a switch because it is only worth naming while
+# real data shows it explaining misses. Measured on a full v11 re-parse
+# (2026-12-04, 34k main-thread requests, 15k with a hash): of the misses that
+# were otherwise "unknown" and had a hash on both sides, 21 of 22 changed
+# shape, against 86 of 15,139 cache hits (0.6%) - so it is a cause, not
+# noise. Unknown misses fell from 60 to 39; the rest predate the hash.
+SHAPE_CAUSE = True
+
+# The CLI's per-session total (cli_cost) may stand in for a model this project
+# cannot price only when it demonstrably covers the same requests: its token
+# count for that model has to agree with the one summed here to within this.
+CLI_FILL_TOLERANCE = 0.02
+
+# Reconciling the rate table against Claude Code's own per-model figures: a
+# model whose estimate and the CLI's figure differ by more than this across
+# recent sessions is named in the notice bar. Below the floor a few cents of
+# rounding would read as a stale rate card.
+RECONCILE_DAYS = 30
+RECONCILE_TOLERANCE = 0.02
+RECONCILE_MIN_USD = 0.05
+
+# The WebSearch tool runs its own model request (query_source
+# web_search_tool), and that request is never written to the transcript - only
+# telemetry and the CLI's cost-state see it. A transcript-only session that
+# searched is therefore estimated low by however much those searches cost.
+WEB_SEARCH_TOOL = "WebSearch"
+# How far Claude Code's own figure has to exceed this page's estimate before
+# a session that used WebSearch is told why.
+CLI_GAP_TOLERANCE = 0.02
+
+# Claude Code deletes transcripts older than cleanupPeriodDays.
+DEFAULT_CLEANUP_DAYS = 30
 # A sentinel for "no prompt seen yet in this session" that no prompt id can
 # equal - None cannot be used, because a request with a NULL prompt_id is a
 # real case and must not read as the start of a turn.
@@ -123,6 +181,11 @@ REPRICED = {"rows": 0}
 # describe nothing for them and the dashboard hides those tiles.
 PROVIDERS = {}
 
+# Unpriced models whose $0.00 rows were filled from Claude Code's own
+# per-session figure during the last collect(): {model: {"rows", "usd",
+# "sessions"}}. See fill_from_cli_cost().
+CLI_FILLED = {}
+
 
 def parse_ts(ts):
     try:
@@ -142,7 +205,7 @@ def note_unpriced(model, tokens, uncosted, provider=None, calls=1):
     """
     e = UNPRICED.setdefault(model or "?",
                             {"rows": 0, "uncosted_rows": 0, "tokens": 0,
-                             "provider": provider})
+                             "provider": provider, "filled_rows": 0})
     e["rows"] += calls
     e["uncosted_rows"] += calls if uncosted else 0
     e["tokens"] += tokens
@@ -166,6 +229,9 @@ def warn_unpriced(stream=sys.stderr):
     for m, e in sorted(real.items(), key=lambda kv: -kv[1]["tokens"]):
         note = (f", {e['uncosted_rows']:,} counted as $0.00"
                 if e["uncosted_rows"] else ", cost breakdown omitted")
+        if e.get("filled_rows"):
+            note += (f", {e['filled_rows']:,} costed from Claude Code's "
+                     "own session figure")
         print(f"  {m:<28} {e['rows']:>6,} rows, "
               f"{e['tokens'] / 1e6:.1f}M tokens{note}", file=stream)
     print("  Add them to PRICES; the next build reprices all history.",
@@ -238,13 +304,16 @@ def cache_scan(con, since=None, canon=None):
     request before it was reading from one: the cache was warm and this
     request did not use it. The cause is the first explanation that fits -
     the model, effort or speed changed under the session, a compaction landed
-    between the two, or the session simply sat idle past the cache's TTL.
-    "unknown" is left as itself rather than guessed at.
+    between the two, the session simply sat idle past the cache's TTL, or
+    (SHAPE_CAUSE) the CLI's hash of the request's cacheable shape differs
+    from the previous request's. "unknown" is left as itself rather than
+    guessed at.
 
     Returns (per_prompt, per_session, ctx) where per_prompt maps a *canonical*
     prompt id (per `canon`, folding injected turns onto their parent - see
     resolve_map()) to [misses, miss_cost] and ctx maps a session id to a list
-    of [t, ctx, cr, cw, model, miss, cause, event, turn, tools, terr] points.
+    of [t, ctx, cr, cw, model, miss, cause, event, turn, tools, terr, tl]
+    points.
 
     `turn` is 1 on the first request of each prompt, which is what lets the
     session timeline show where one turn ends and the next begins; it is the
@@ -252,7 +321,10 @@ def cache_scan(con, since=None, canon=None):
     new one. `tools` and `terr` are the tool calls, and the failed ones, that
     landed between the previous request and this one - which is exactly the
     set whose results this request is carrying, so the density lane and the
-    context curve are measuring the same thing at the same x.
+    context curve are measuring the same thing at the same x. `tl` is the
+    same calls broken down by tool, [name, calls, failed, duration_ms,
+    result_bytes] each, most-called first, which is what the timeline's tool
+    lane reports under the pointer.
 
     `canon` defaults to resolve_map(con) when not passed by a caller that
     already has it.
@@ -276,17 +348,23 @@ def cache_scan(con, since=None, canon=None):
     # are left out of the series.
     tools = defaultdict(list)
     tsql, targs = _since_clause(
-        "SELECT session_id, ts, COALESCE(is_error, 0) FROM tool_calls "
+        "SELECT session_id, ts, COALESCE(is_error, 0), tool_name, detail, "
+        "duration_ms, result_bytes FROM tool_calls "
         "WHERE session_id IS NOT NULL AND agent_name IS NULL", since)
-    for sid, ts, bad in con.execute(tsql + " ORDER BY session_id, ts", targs):
-        tools[sid].append((ts or "", bad))
+    for sid, ts, bad, name, detail, ms, rbytes in con.execute(
+            tsql + " ORDER BY session_id, ts", targs):
+        # Spelled the way the prompt rows spell it (see collect()), so a skill
+        # reads the same in the timeline as in the prompt's own tool list.
+        display = (f"Skill:{detail}" if (name == "Skill" and detail)
+                   else (name or "?"))
+        tools[sid].append((ts or "", bad, display, ms, rbytes))
 
     sql, args = _since_clause(
         """SELECT session_id, prompt_id, ts, model, provider, effort, speed,
                   inference_geo, COALESCE(cache_read_tokens, 0),
                   COALESCE(cache_create_tokens, 0),
                   COALESCE(cache_5m_tokens, 0), COALESCE(cache_1h_tokens, 0),
-                  COALESCE(context_tokens, 0)
+                  COALESCE(context_tokens, 0), shape_hash
              FROM api_requests
             WHERE session_id IS NOT NULL
               AND """ + MAIN_QS_SQL, since)
@@ -302,7 +380,7 @@ def cache_scan(con, since=None, canon=None):
     tls, ti = [], 0
 
     for (sid, pid, ts, model, provider, effort, speed, geo, cr, cw, c5, c1,
-         ctx_tokens) in con.execute(sql, args):
+         ctx_tokens, shape) in con.execute(sql, args):
         if sid != cur:
             cur, prev, last_pid = sid, None, _NO_PROMPT
             evs, ei = events.get(sid) or [], 0
@@ -319,10 +397,25 @@ def cache_scan(con, since=None, canon=None):
             seen.append(evs[ei][1])
             ei += 1
         n_tools = n_terr = 0
+        by_name = {}
         while ti < len(tls) and tls[ti][0] <= (ts or ""):
+            _, bad, name, ms, rbytes = tls[ti]
             n_tools += 1
-            n_terr += 1 if tls[ti][1] else 0
+            n_terr += 1 if bad else 0
+            # [name, calls, failed, duration ms, result bytes]. A duration or
+            # size is None until some call of that name reported one, so a sum
+            # is never a zero standing in for "not recorded".
+            agg = by_name.get(name)
+            if agg is None:
+                agg = by_name[name] = [name, 0, 0, None, None]
+            agg[1] += 1
+            agg[2] += 1 if bad else 0
+            if ms is not None:
+                agg[3] = (agg[3] or 0) + ms
+            if rbytes is not None:
+                agg[4] = (agg[4] or 0) + rbytes
             ti += 1
+        tool_list = sorted(by_name.values(), key=lambda a: (-a[1], a[0]))
         dt = parse_ts(ts)
         # "normal" and "standard" both mean the request was not fast mode;
         # without this a standard->NULL pair (or vice versa) reads as a
@@ -347,6 +440,12 @@ def cache_scan(con, since=None, canon=None):
                 cause = "compact"
             elif gap is not None and gap > ttl:
                 cause = "idle_gap"
+            elif (SHAPE_CAUSE and shape is not None and prev[5] is not None
+                  and shape != prev[5]):
+                # Checked after the idle gap: an expired cache is a complete
+                # explanation on its own, and a model or effort switch moves
+                # the hash too, so those are named for what they were.
+                cause = "shape_change"
             else:
                 cause = "unknown"
             rate = resolve(model, ts, provider, speed, geo)
@@ -368,8 +467,8 @@ def cache_scan(con, since=None, canon=None):
             last_pid = cpid
         points.append([int(dt.timestamp()) if dt else None, ctx_tokens, cr, cw,
                        model, miss, cause, seen[0] if seen else None, turn,
-                       n_tools, n_terr])
-        prev = (cr, model, effort, speed_n, dt)
+                       n_tools, n_terr, tool_list])
+        prev = (cr, model, effort, speed_n, dt, shape)
     return per_prompt, per_session, ctx
 
 
@@ -420,22 +519,27 @@ def agent_spans(con, since=None):
                   SUM(MAX(COALESCE(cache_create_tokens, 0)
                           - COALESCE(cache_5m_tokens, 0)
                           - COALESCE(cache_1h_tokens, 0), 0)),
-                  SUM(cost_usd), MIN(ts), MAX(ts), """ + pricing.LONG_PROMPT_SQL
-        + """
+                  SUM(cost_usd), MIN(ts), MAX(ts),
+                  SUM(COALESCE(web_search_requests, 0)), """
+        + pricing.LONG_PROMPT_SQL + """
              FROM api_requests
             WHERE agent_name IS NOT NULL AND session_id IS NOT NULL""", since)
     acc = {}
     for (sid, aid, model, provider, speed, geo, nocost, calls, inp, out, cr,
-         cw, c5, c1, unsplit, cost, ts_min, ts_max, long_prompt) in con.execute(
+         cw, c5, c1, unsplit, cost, ts_min, ts_max, searches,
+         long_prompt) in con.execute(
             sql + """ GROUP BY session_id, agent_name, model, provider, speed,
                                inference_geo, cost_usd IS NULL,
                                substr(ts, 1, 10), """ + pricing.LONG_PROMPT_SQL,
             args):
         rate = pricing.resolve(model, ts_min, provider, speed, geo)
         if nocost:
-            cost = 0.0 if rate is None else pricing.cost_at(
+            # The per-search fee is billed whatever the model: Claude Code's
+            # own figure (cost_usd, when there is one) already includes it.
+            cost = (0.0 if rate is None else pricing.cost_at(
                 rate, inp, out, cr, c5, c1, unsplit, provider,
-                long_prompt=bool(long_prompt))
+                long_prompt=bool(long_prompt))) + pricing.web_search_cost(
+                    searches)
         a = acc.get((sid, aid))
         if a is None:
             a = acc[(sid, aid)] = {"agent": aid, "t0": ts_min, "t1": ts_max,
@@ -484,7 +588,8 @@ def agent_spans(con, since=None):
     return dict(out_by_session)
 
 
-def compute_blocks(con, now=None, days=BLOCK_DAYS, factors=None):
+def compute_blocks(con, now=None, days=BLOCK_DAYS, factors=None,
+                   fill_rates=None):
     """ccusage-style 5h billing blocks over the recent past, newest last.
 
     The 5h window tile is the open block (see current_window()). A block opens
@@ -502,10 +607,13 @@ def compute_blocks(con, now=None, days=BLOCK_DAYS, factors=None):
     session_id -> the scale reprice_from_run_cost() applied to that session's
     rows; applying it here keeps a block from disagreeing with the prompts
     inside it, and a scaled request is an estimate of its share, so it is
-    flagged as one.
+    flagged as one. `fill_rates` is (session_id, model) -> USD per token for
+    the unpriced models fill_from_cli_cost() costed from Claude Code's own
+    session figure, for the same reason.
     """
     now = now or datetime.now(timezone.utc)
     factors = factors or {}
+    fill_rates = fill_rates or {}
     cutoff = now - timedelta(days=days)
     cutoff_day = (cutoff - timedelta(days=1)).strftime("%Y-%m-%d")
     burn_since = now - timedelta(minutes=BURN_WINDOW_MIN)
@@ -521,13 +629,14 @@ def compute_blocks(con, now=None, days=BLOCK_DAYS, factors=None):
     end = None
     burn_tokens = burn_usd = 0.0
     for (ts, sid, model, provider, speed, geo, inp, out, cr, cw, c5, c1,
-         cost) in con.execute(
+         cost, searches) in con.execute(
             """SELECT ts, session_id, model, provider, speed, inference_geo,
                       COALESCE(input_tokens, 0), COALESCE(output_tokens, 0),
                       COALESCE(cache_read_tokens, 0),
                       COALESCE(cache_create_tokens, 0),
                       COALESCE(cache_5m_tokens, 0),
-                      COALESCE(cache_1h_tokens, 0), cost_usd
+                      COALESCE(cache_1h_tokens, 0), cost_usd,
+                      COALESCE(web_search_requests, 0)
                  FROM api_requests WHERE ts >= ? ORDER BY ts""",
             (cutoff_day,)):
         dt = parse_ts(ts)
@@ -542,7 +651,12 @@ def compute_blocks(con, now=None, days=BLOCK_DAYS, factors=None):
             except KeyError:
                 rate = rates[key] = pricing.resolve(model, ts, provider, speed,
                                                     geo)
-            if rate is None:
+            fill = fill_rates.get((sid, model)) if rate is None else None
+            if fill is not None:
+                # An unpriced model whose session total Claude Code measured:
+                # the same per-token share of it the prompt rows were given.
+                cost = fill * (inp + out + cr + cw)
+            elif rate is None:
                 cost = 0.0
                 # Zero-token rows are placeholders ('<synthetic>'), not a
                 # model that billed anything - same rule as warn_unpriced().
@@ -552,6 +666,7 @@ def compute_blocks(con, now=None, days=BLOCK_DAYS, factors=None):
                                max(cw - c5 - c1, 0), provider,
                                long_prompt=pricing.is_long(rate,
                                                            inp + cr + cw))
+            cost += pricing.web_search_cost(searches)
         f = factors.get(sid)
         if f is not None:
             cost *= f
@@ -631,8 +746,18 @@ def tool_errors(con, since=None, until=None):
         sql, args = sql + " AND ts < ?", args + (until,)
     kinds = [[str(e), n] for e, n in con.execute(sql + " GROUP BY error", args)]
     kinds.sort(key=lambda k: -k[1])
+    # Turns that ended badly without an API error - a Stop hook that failed,
+    # a refusal, retries given up on. The dashboard counts these per prompt;
+    # this is the same tally for a caller with no rows (digest.py's week).
+    sql, args = _since_clause(
+        "SELECT kind, COUNT(*) FROM session_events WHERE kind IN ("
+        + ",".join("?" * len(TURN_FAILURE_KINDS)) + ")", since,
+        TURN_FAILURE_KINDS)
+    if until:
+        sql, args = sql + " AND ts < ?", args + (until,)
+    fails = {k: n for k, n in con.execute(sql + " GROUP BY kind", args)}
     return {"tools": tools, "api": sum(k[1] for k in kinds),
-            "api_kinds": kinds[:10]}
+            "api_kinds": kinds[:10], "turn_fails": fails}
 
 
 def tool_overhead(con, since=None):
@@ -673,6 +798,21 @@ def cost_basis(con, since=None):
     return "mixed"
 
 
+def session_name(custom_title, title, ai_title):
+    """What a session is called: the user's own /rename first, then the name
+    Claude Desktop gives it, then the one the CLI generated. A name somebody
+    chose beats one a model guessed."""
+    return custom_title or title or ai_title or None
+
+
+def account_hash(account_uuid):
+    """A short, stable stand-in for an account id. Enough to tell two accounts
+    apart on one machine, and nothing that names the person behind either."""
+    if not account_uuid:
+        return None
+    return hashlib.sha256(str(account_uuid).encode("utf-8")).hexdigest()[:8]
+
+
 def session_lookups(con):
     """Per-session display facts as five dicts keyed by session_id:
     (project, kind, title, meta, slug_display).
@@ -685,12 +825,18 @@ def session_lookups(con):
     session_title = {}
     session_meta = {}
     slug_display = {}
-    for sid, proj, cwd, label, title, first_ts, last_ts in con.execute(
+    for (sid, proj, cwd, label, title, first_ts, last_ts, custom, ai, entry,
+         account, parent, via, skind) in con.execute(
             "SELECT session_id, project, cwd, source_label, title, "
-            "first_ts, last_ts FROM sessions"):
-        if title:
-            session_title[sid] = title
-        session_meta[sid] = {"first_ts": first_ts, "last_ts": last_ts}
+            "first_ts, last_ts, custom_title, ai_title, entrypoint, "
+            "account_uuid, parent_session_id, derived_via, session_kind "
+            "FROM sessions"):
+        name = session_name(custom, title, ai)
+        if name:
+            session_title[sid] = name
+        session_meta[sid] = {"first_ts": first_ts, "last_ts": last_ts,
+                             "entry": entry, "account": account_hash(account),
+                             "parent": parent, "via": via, "skind": skind}
         label = label or ""
         base = os.path.basename((cwd or "").rstrip("\\/"))
         disp = f"{label}/{base}" if (label and base) else (base or proj)
@@ -739,6 +885,8 @@ def reprice_from_run_cost(con, emitted, factors=None):
             g["comp"] = [c * factor for c in g["comp"]]
             for m in g["models"].values():
                 m["cost"] *= factor
+            for k in g.get("attr") or ():
+                g["attr"][k] *= factor
             # The session total is authoritative; this row's share of it is
             # not. Each prompt gets the total scaled by its own estimate, so
             # the figure on the row is still an estimate - a better one - and
@@ -749,6 +897,408 @@ def reprice_from_run_cost(con, emitted, factors=None):
             factors[sid] = factor
         repriced += len(group)
     return repriced
+
+
+def load_cli_costs(con):
+    """session_id -> Claude Code's own measured total for that session.
+
+    From the transcript's cost-state record (db.cli_cost): `cost` is the
+    session's total, `usage` the per-model breakdown it was computed from,
+    `partial` true when the CLI itself said a model's cost was unknown to it.
+    """
+    out = {}
+    for sid, cost, usage, has_unknown, api_ms, tool_ms, wall_ms in con.execute(
+            "SELECT session_id, cost_usd, model_usage, has_unknown, api_ms, "
+            "tool_ms, wall_ms FROM cli_cost"):
+        try:
+            parsed = json.loads(usage) if usage else {}
+        except ValueError:
+            parsed = {}
+        out[sid] = {"cost": cost, "usage": parsed if isinstance(parsed, dict)
+                    else {}, "partial": bool(has_unknown), "api_ms": api_ms,
+                    "tool_ms": tool_ms, "wall_ms": wall_ms}
+    return out
+
+
+def _usage_tokens(u):
+    """Billed tokens in one modelUsage entry (thinking is inside output)."""
+    return sum(int(u.get(k) or 0) for k in (
+        "inputTokens", "outputTokens", "cacheReadInputTokens",
+        "cacheCreationInputTokens"))
+
+
+def _usage_entry(usage, model):
+    """The modelUsage entry for `model`, matched exactly, then ignoring a
+    "[1m]" context suffix on either side."""
+    if model in usage:
+        return usage[model]
+    want = (model or "").split("[")[0]
+    for key, u in usage.items():
+        if str(key).split("[")[0] == want:
+            return u
+    return None
+
+
+def fill_from_cli_cost(cli, emitted):
+    """Cost the unpriced models' $0.00 rows from Claude Code's own figure.
+
+    A model this project has no rate for (a gateway model such as
+    `deepseek/...`) is counted as $0.00 on every row costed here, which is an
+    absence, not a measurement. The CLI's cost-state record carries the
+    session's spend per model, priced by the CLI itself, so for those models
+    it can stand in - but only where it provably covers the same requests:
+    its token count for the model has to match the one summed over this
+    session's rows to within CLI_FILL_TOLERANCE. A resumed session whose
+    record covers one process, or a session only partly ingested, fails that
+    and keeps its $0.00 (and the notice bar keeps naming the model).
+
+    What the CLI measured is the session, not the prompt, so the figure (less
+    whatever OTel rows already reported for that model) is shared out over
+    the uncosted rows by their tokens, and those rows stay estimated - the
+    same bargain reprice_from_run_cost() makes. Returns {(session, model):
+    USD per token} so the billing blocks can follow.
+    """
+    CLI_FILLED.clear()
+    rates = {}
+    for sid, group in emitted.items():
+        rec = cli.get(sid)
+        if not rec or not rec["usage"]:
+            continue
+        models = set()
+        for g in group:
+            models.update(m for m, t in g["unpriced_tok"].items() if t > 0)
+        for model in models:
+            u = _usage_entry(rec["usage"], model)
+            if not u:
+                continue
+            cli_usd = float(u.get("costUSD") or 0.0)
+            ours = sum(g["models"][model]["in"] + g["models"][model]["out"]
+                       + g["models"][model]["cr"] + g["models"][model]["cw"]
+                       for g in group if model in g["models"])
+            theirs = _usage_tokens(u)
+            if (cli_usd <= 0 or ours <= 0 or abs(theirs - ours)
+                    > CLI_FILL_TOLERANCE * max(theirs, ours)):
+                continue
+            known = sum(g["models"][model]["cost"] for g in group
+                        if model in g["models"])
+            uncosted = sum(g["unpriced_tok"].get(model, 0) for g in group)
+            left = cli_usd - known
+            if left <= 0 or uncosted <= 0:
+                continue
+            per_tok = left / uncosted
+            rates[(sid, model)] = per_tok
+            f = CLI_FILLED.setdefault(model, {"rows": 0, "calls": 0,
+                                              "usd": 0.0, "sessions": 0,
+                                              "fallback": False})
+            f["sessions"] += 1
+            # hasUnknownModelCost: the CLI had no rate of its own for some
+            # model and billed it at a fallback - for a gateway model, this
+            # one. Its figure is then its estimate, and the notice says so.
+            f["fallback"] = f["fallback"] or rec["partial"]
+            f["usd"] += left
+            for g in group:
+                tok = g["unpriced_tok"].get(model, 0)
+                if not tok:
+                    continue
+                add = per_tok * tok
+                g["cost"] += add
+                g["models"][model]["cost"] += add
+                g["est"] = True
+                for (m, dim, name), t in g["unpriced_attr"].items():
+                    if m == model:
+                        g["attr"][(dim, name)] += per_tok * t
+                calls = g["unpriced_calls"].get(model, 0)
+                f["rows"] += 1
+                f["calls"] += calls
+                e = UNPRICED.get(model)
+                if e is not None:
+                    e["uncosted_rows"] = max(e["uncosted_rows"] - calls, 0)
+                    e["filled_rows"] = e.get("filled_rows", 0) + calls
+    return rates
+
+
+def pricing_check(con, cli, now=None, days=RECONCILE_DAYS):
+    """This project's rate table against Claude Code's own per-model figures.
+
+    For every recent session with a cost-state record, the record's token
+    counts are billed here (pricing.cost_at plus the web search fee) and set
+    beside the costUSD the CLI computed from the same counts. Summed per model
+    across sessions, a gap past RECONCILE_TOLERANCE means the two disagree on
+    a rate - usually a card that changed after pricing.py was last updated -
+    and the notice bar names it. That is how a stale rate gets noticed.
+
+    The counts are a session's sum, so a model with a long-prompt card
+    (Haiku 5.5) cannot be billed exactly from them: it is bounded instead,
+    every request short at one end and every request long at the other, and
+    only a CLI figure outside that range counts as a disagreement. Sessions
+    that ran fast mode or a pinned region are left out, because a session's
+    sum cannot say which requests carried the surcharge either.
+
+    Returns [{model, cli, est, pct, sessions}], worst first, for the models
+    that disagree; `est` is the bound nearest the CLI's figure.
+    """
+    now = now or datetime.now(timezone.utc)
+    cutoff = (now - timedelta(days=days)).isoformat()
+    meta = {sid: (first, last) for sid, first, last in con.execute(
+        "SELECT session_id, first_ts, last_ts FROM sessions")}
+    surcharged = {sid for (sid,) in con.execute(
+        "SELECT DISTINCT session_id FROM api_requests "
+        "WHERE speed = 'fast' OR inference_geo = 'us'")}
+    acc = {}
+    for sid, rec in cli.items():
+        first, last = meta.get(sid, (None, None))
+        if not last or last < cutoff or sid in surcharged:
+            continue
+        for model, u in rec["usage"].items():
+            if not isinstance(u, dict) or u.get("costUSD") is None:
+                continue
+            rate = pricing.resolve(model, first)
+            if rate is None:
+                continue
+            provider = pricing.canonical_model(model)[1]
+            inp = int(u.get("inputTokens") or 0)
+            out = int(u.get("outputTokens") or 0)
+            cr = int(u.get("cacheReadInputTokens") or 0)
+            cc = int(u.get("cacheCreationInputTokens") or 0)
+            c5 = int(u.get("cacheCreationEphemeral5mInputTokens") or 0)
+            c1 = int(u.get("cacheCreationEphemeral1hInputTokens") or 0)
+            fee = pricing.web_search_cost(int(u.get("webSearchRequests") or 0))
+            args = (rate, inp, out, cr, c5, c1, max(cc - c5 - c1, 0),
+                    provider)
+            lo = pricing.cost_at(*args) + fee
+            hi = (pricing.cost_at(*args, long_prompt=True) + fee
+                  if rate.long_mult else lo)
+            a = acc.setdefault(model.split("[")[0],
+                               {"cli": 0.0, "lo": 0.0, "hi": 0.0,
+                                "sessions": 0})
+            a["cli"] += float(u["costUSD"])
+            a["lo"] += lo
+            a["hi"] += hi
+            a["sessions"] += 1
+    out = []
+    for model, a in acc.items():
+        if a["cli"] < RECONCILE_MIN_USD:
+            continue
+        if a["cli"] < a["lo"]:
+            est = a["lo"]
+        elif a["cli"] > a["hi"]:
+            est = a["hi"]
+        else:
+            continue
+        if est <= 0:
+            continue
+        pct = (a["cli"] - est) / est
+        if abs(pct) > RECONCILE_TOLERANCE:
+            out.append({"model": model, "cli": round(a["cli"], 4),
+                        "est": round(est, 4), "pct": round(100 * pct, 1),
+                        "sessions": a["sessions"]})
+    out.sort(key=lambda d: -abs(d["pct"]))
+    return out
+
+
+def side_requests(con, since=None):
+    """What the requests that are not the conversation cost, by kind.
+
+    Every prompt row already includes these - they carry the prompt's id - so
+    this is a breakdown of money already counted, not more of it: the CLI's
+    own helpers (titles, summaries, suggestions, the web helpers) and plugin
+    model calls, grouped through qs_group() rather than a WHERE on any one
+    spelling. Priced the way collect() prices a row.
+    """
+    sql, args = _since_clause(
+        """SELECT query_source, model, provider, speed, inference_geo,
+                  cost_usd IS NULL, COUNT(*),
+                  SUM(COALESCE(input_tokens, 0)),
+                  SUM(COALESCE(output_tokens, 0)),
+                  SUM(COALESCE(cache_read_tokens, 0)),
+                  SUM(COALESCE(cache_5m_tokens, 0)),
+                  SUM(COALESCE(cache_1h_tokens, 0)),
+                  SUM(MAX(COALESCE(cache_create_tokens, 0)
+                          - COALESCE(cache_5m_tokens, 0)
+                          - COALESCE(cache_1h_tokens, 0), 0)),
+                  SUM(cost_usd), MIN(ts),
+                  SUM(COALESCE(web_search_requests, 0)), """
+        + pricing.LONG_PROMPT_SQL + """
+             FROM api_requests WHERE 1=1""", since)
+    by = {}
+    for (qs, model, provider, speed, geo, nocost, n, inp, out, cr, c5, c1,
+         unsplit, cost, ts, searches, long_prompt) in con.execute(
+            sql + """ GROUP BY query_source, model, provider, speed,
+                               inference_geo, cost_usd IS NULL,
+                               substr(ts, 1, 10), """
+            + pricing.LONG_PROMPT_SQL, args):
+        group = qs_group(qs)
+        if group in ("main", "subagent"):
+            continue
+        if nocost:
+            rate = pricing.resolve(model, ts, provider, speed, geo)
+            cost = (0.0 if rate is None else pricing.cost_at(
+                rate, inp, out, cr, c5, c1, unsplit, provider,
+                long_prompt=bool(long_prompt))) + pricing.web_search_cost(
+                    searches)
+        e = by.setdefault(qs, [qs, group, 0, 0.0])
+        e[2] += n
+        e[3] += cost or 0.0
+    rows = sorted(([q, g, n, round(c, 4)] for q, g, n, c in by.values()),
+                  key=lambda x: -x[3])
+    return {"by_source": rows[:12],
+            "plugin": round(sum(x[3] for x in rows if x[1] == "plugin"), 4),
+            "side": round(sum(x[3] for x in rows if x[1] == "side"), 4),
+            "calls": sum(x[2] for x in rows)}
+
+
+def turn_events(con, canon, since=None):
+    """Per canonical prompt: turn wall time (ms) and how many turns failed.
+
+    Both come from session_events, which carries the prompt id. The CLI's
+    own turn timer measures the whole turn including the user's own waits
+    inside it (permission prompts), which is why it is shown beside the
+    dashboard's request-span figure rather than replacing it.
+    """
+    turn_ms = defaultdict(int)
+    fails = defaultdict(lambda: defaultdict(int))
+    kinds = (TURN_KIND,) + TURN_FAILURE_KINDS
+    sql, args = _since_clause(
+        "SELECT prompt_id, kind, COUNT(*), SUM(COALESCE(value, 0)) "
+        "FROM session_events WHERE prompt_id IS NOT NULL AND kind IN ("
+        + ",".join("?" * len(kinds)) + ")", since, kinds)
+    for pid, kind, n, total in con.execute(
+            sql + " GROUP BY prompt_id, kind", args):
+        cpid = canon.get(pid, pid)
+        if kind == TURN_KIND:
+            turn_ms[cpid] += total or 0
+        else:
+            fails[cpid][kind] += n
+    return turn_ms, fails
+
+
+def session_hooks(con, since=None):
+    """session_id -> [Stop hooks run, hook failures].
+
+    'stop_hooks' is the transcript's stop_hook_summary: `value` is how many
+    hooks ran, `detail` is NULL when they all succeeded or "N error(s): ..."
+    when some failed. 'hook_error' is telemetry's: one row per failed hook of
+    any kind (PreToolUse as much as Stop). The two overlap on Stop hooks and
+    nothing says which telemetry row a summary already counted, so failures
+    are the larger of the two tallies - never double-counted, and a lower
+    bound when both sources saw different failures.
+    """
+    hooks = {}
+    loose = defaultdict(int)
+    sql, args = _since_clause(
+        "SELECT session_id, kind, value, detail FROM session_events "
+        "WHERE session_id IS NOT NULL AND kind IN ("
+        + ",".join("?" * len(HOOK_KINDS)) + ")", since, HOOK_KINDS)
+    for sid, kind, value, detail in con.execute(sql, args):
+        if kind == "stop_hooks":
+            h = hooks.setdefault(sid, [0, 0])
+            h[0] += value or 0
+            if detail:
+                m = _LEADING_INT.match(str(detail))
+                h[1] += int(m.group(1)) if m else 1
+        else:
+            loose[sid] += 1
+    for sid, n in loose.items():
+        h = hooks.setdefault(sid, [0, 0])
+        h[1] = max(h[1], n)
+    return hooks
+
+
+_LEADING_INT = re.compile(r"\s*(\d+)")
+
+
+_GATEWAY_PREFIX = re.compile(r"^[a-z0-9_.-]+/(?=claude-)")
+
+
+def _model_key(model):
+    """A model id with the decorations that do not change the model taken
+    off: a "[1m]" context suffix, case, and a gateway's spelling of a Claude
+    model ("anthropic/claude-sonnet-5.5" is claude-sonnet-5-5)."""
+    m = model.split("[")[0].strip().lower()
+    if _GATEWAY_PREFIX.match(m):
+        m = _GATEWAY_PREFIX.sub("", m).replace(".", "-")
+    return m
+
+
+def _same_model(requested, served):
+    """Did the request get the model it asked for?
+
+    The CLI records what was asked for in whatever form it was asked - an
+    alias ("opus", "sonnet[1m]") as often as a full id - so an alias counts
+    as satisfied by any model of that family, and two full ids are the same
+    model when they resolve to the same rate-table entry (a dated snapshot
+    and its undated name, say). Two ids neither table knows must match
+    exactly.
+    """
+    if not requested or not served:
+        return True
+    req, srv = _model_key(requested), _model_key(served)
+    if req == srv:
+        return True
+    if "-" not in req and "/" not in req:   # an alias: "opus", "haiku"
+        return req in srv
+    a = pricing.base_model(req)
+    b = pricing.base_model(srv)
+    return bool(a and b and a == b)
+
+
+def request_details(con, canon, since=None):
+    """Per canonical prompt: what its requests did besides spend tokens.
+
+    {pid: {"think_ms", "iter_n", "iter_max", "sub": [[asked, got, n]],
+    "adv": [model, ...]}} - thinking time, requests that ran more than one
+    server-side iteration, requests served by a model other than the one
+    asked for, and the configured advisor model where it is not the model
+    doing the work. Only prompts with something to say are present.
+    """
+    out = {}
+    sql, args = _since_clause(
+        """SELECT prompt_id, requested_model, model, advisor_model,
+                  SUM(COALESCE(thinking_ms, 0)),
+                  SUM(CASE WHEN iterations > 1 THEN 1 ELSE 0 END),
+                  MAX(COALESCE(iterations, 0)), COUNT(*)
+             FROM api_requests
+            WHERE prompt_id IS NOT NULL
+              AND (requested_model IS NOT NULL OR advisor_model IS NOT NULL
+                   OR thinking_ms IS NOT NULL OR iterations > 1)""", since)
+    for (pid, asked, got, adv, think, iter_n, iter_max, n) in con.execute(
+            sql + " GROUP BY prompt_id, requested_model, model, advisor_model",
+            args):
+        cpid = canon.get(pid, pid)
+        d = out.setdefault(cpid, {"think_ms": 0, "iter_n": 0, "iter_max": 0,
+                                  "sub": [], "adv": []})
+        d["think_ms"] += think or 0
+        d["iter_n"] += iter_n or 0
+        d["iter_max"] = max(d["iter_max"], iter_max or 0)
+        if asked and got and not _same_model(asked, got):
+            d["sub"].append([asked, got, n])
+        # advisorModel is the configured advisor, recorded on every request
+        # whether or not it was consulted - on real transcripts mostly the
+        # serving model itself. Only an advisor other than the model doing
+        # the work says anything.
+        if adv and got and not _same_model(adv, got) and adv not in d["adv"]:
+            d["adv"].append(adv)
+    return {p: d for p, d in out.items()
+            if d["think_ms"] or d["iter_n"] or d["sub"] or d["adv"]}
+
+
+def model_status(models, today=None):
+    """{model: [status, date]} for the models that are retired or have a
+    retirement announced - an id with nothing to say is left out.
+
+    `status` is pricing.status(): "retired" once the date has passed (or for
+    a model retired before dates were recorded, whose date is None), "active"
+    for an announced date still ahead. The page says "retired" or "retiring
+    <date>" beside the model, so a line that stops is explained rather than
+    left a mystery.
+    """
+    out = {}
+    for m in sorted(models):
+        st = pricing.status(m, today)
+        when = pricing.retired_on(m)
+        if st == "retired" or when:
+            out[m] = [st, when]
+    return out
 
 
 def agent_identity(con):
@@ -836,20 +1386,42 @@ def collect(con, since=None):
             # the notice bar names the models from UNPRICED instead - but the
             # run_cost repricing below has to see it.
             "unpriced": False,
+            # Cost by what drove the request - a skill, a plugin, an MCP
+            # server - keyed (dimension, name). Summed by the same pricing
+            # path as `cost`, so it scales with it when the row is repriced.
+            "attr": defaultdict(float),
+            # Internal: tokens and requests on an unpriced model that carry no
+            # cost at all, per model, and the same tokens by attribution, so
+            # fill_from_cli_cost() can hand them a share of what Claude Code
+            # measured for that model.
+            "unpriced_tok": defaultdict(int),
+            "unpriced_calls": defaultdict(int),
+            "unpriced_attr": defaultdict(int),
         }
 
+    # prompts.kind says who spoke: a person ("human", or NULL on files older
+    # than the marker), or the harness on someone's behalf - a slash command,
+    # a scheduled or /loop run, a teammate, a background agent reporting back.
+    # Those last are folded onto the human prompt before them (see
+    # resolve_map), so a row carries its own kind only when it stood alone,
+    # and a count of what was folded into it otherwise.
+    folded_kinds = defaultdict(lambda: defaultdict(int))
     prompt_sql, prompt_args = _since_clause(
-        "SELECT prompt_id, session_id, project, ts, text, injected "
+        "SELECT prompt_id, session_id, project, ts, text, injected, kind "
         "FROM prompts WHERE 1=1", since)
-    for pid, sid, project, ts, text, injected in con.execute(prompt_sql,
-                                                             prompt_args):
+    for pid, sid, project, ts, text, injected, pkind in con.execute(
+            prompt_sql, prompt_args):
         target = canon.get(pid, pid)
         if target != pid:
-            continue  # injected + folded; its usage lands on the canonical row
+            # injected + folded; its usage lands on the canonical row
+            if pkind and pkind != HUMAN_KIND:
+                folded_kinds[target][pkind] += 1
+            continue
         r = new_row(pid)
         r.update(ts=ts or "", last_ts=ts or "", session=sid,
                  project=project or session_project.get(sid) or "?",
-                 text=(text or "")[:MAX_TEXT], injected=injected)
+                 text=(text or "")[:MAX_TEXT], injected=injected,
+                 pkind=pkind if pkind != HUMAN_KIND else None)
         rows[pid] = r
 
     def bucket(pid):
@@ -885,12 +1457,23 @@ def collect(con, since=None):
                           - COALESCE(cache_1h_tokens, 0), 0)),
                   SUM(cost_usd), MIN(ts), MAX(ts),
                   SUM(COALESCE(thinking_tokens, 0)),
-                  SUM(COALESCE(server_tool_requests, 0)),
+                  SUM(COALESCE(web_search_requests, server_tool_requests, 0)),
+                  SUM(COALESCE(web_search_requests, 0)),
                   SUM(CASE WHEN stop_reason = 'max_tokens' THEN 1 ELSE 0 END),
                   MAX(CASE WHEN """ + MAIN_QS_SQL + """
                            THEN COALESCE(context_tokens, 0) ELSE 0 END),
-                  """ + pricing.LONG_PROMPT_SQL + """
+                  """ + pricing.LONG_PROMPT_SQL + """,
+                  skill, plugin, mcp_server
            FROM api_requests WHERE prompt_id IS NOT NULL""", since)
+    # Web searches: the real count where the request recorded one (v11's
+    # web_search_requests), else server_tool_requests, which is what was
+    # shown before and over-counts by every web fetch. Only the real count
+    # is billed - $0.01 a search - and only on rows costed here: an OTel
+    # row's cost_usd is the CLI's own figure, which already includes it.
+    #
+    # skill / plugin / mcp_server join the key so a prompt's cost can be
+    # broken down by what drove each request. They are NULL on almost every
+    # request, so the group count barely moves.
     # Peak context is the main conversation's window, not a subagent's: a
     # subagent runs against its own, so its context_tokens is not a reading of
     # the window this prompt was filling. cache_scan() filters the session's
@@ -908,11 +1491,13 @@ def collect(con, since=None):
     # sum over the group cannot say (pricing.LONG_PROMPT_SQL).
     for (pid, sid, model, provider, agent, nocost, effort, speed, geo, calls,
          inp, out, cr, cw, c5, c1, unsplit, cost, ts_min, ts_max, thinking,
-         server_tools, max_stops, peak_ctx, long_prompt) in con.execute(
+         searches_shown, searches, max_stops, peak_ctx, long_prompt, skill,
+         plugin, mcp) in con.execute(
             req_sql + """
                GROUP BY prompt_id, session_id, model, provider, agent_name,
                         cost_usd IS NULL, effort, speed, inference_geo,
-                        substr(ts, 1, 10), """ + pricing.LONG_PROMPT_SQL,
+                        substr(ts, 1, 10), """ + pricing.LONG_PROMPT_SQL
+            + ", skill, plugin, mcp_server",
             req_args):
         long_prompt = bool(long_prompt)
         if provider:
@@ -932,23 +1517,32 @@ def collect(con, since=None):
         if speed == "fast":
             r["fast_calls"] += calls
         r["thinking"] += thinking or 0
-        r["web_searches"] += server_tools or 0
+        r["web_searches"] += searches_shown or 0
         r["max_tokens_stops"] += max_stops or 0
         if (peak_ctx or 0) > r["peak_ctx"]:
             r["peak_ctx"] = peak_ctx or 0
         rate = resolve(model, ts_min, provider, speed, geo)
+        drivers = [d for d in (("skill", skill), ("plugin", plugin),
+                               ("mcp", mcp)) if d[1]]
         if rate is None:
             note_unpriced(model, inp + out + cr + cw,
                           uncosted=bool(nocost), provider=provider,
                           calls=calls)
             r["unpriced"] = True
+            if nocost:
+                r["unpriced_tok"][model] += inp + out + cr + cw
+                r["unpriced_calls"][model] += calls
+                for d in drivers:
+                    r["unpriced_attr"][(model,) + d] += inp + out + cr + cw
         if nocost:
-            cost = 0.0 if rate is None else cost_at(
+            cost = (0.0 if rate is None else cost_at(
                 rate, inp, out, cr, c5, c1, unsplit, provider,
-                long_prompt=long_prompt)
+                long_prompt=long_prompt)) + pricing.web_search_cost(searches)
             r["est"] = True
         m["cost"] += cost
         r["cost"] += cost
+        for d in drivers:
+            r["attr"][d] += cost or 0.0
         # Cost components from the pricing table; when the CLI reported an
         # authoritative total, scale the split so components sum to it.
         if rate is not None:
@@ -1040,8 +1634,14 @@ def collect(con, since=None):
     factors = {}
     repriced = reprice_from_run_cost(con, emitted, factors)
     REPRICED["rows"] = repriced
+    # After the run_cost repricing, which leaves any session with an unpriced
+    # prompt alone - so the two never both scale the same row.
+    cli = load_cli_costs(con)
+    fill_rates = fill_from_cli_cost(cli, emitted)
 
     agent_meta = agent_identity(con)
+    turn_ms, turn_fails = turn_events(con, canon, since)
+    details = request_details(con, canon, since)
 
     per_prompt_cache, per_session_cache, ctx_series = cache_scan(con, since,
                                                                  canon)
@@ -1133,6 +1733,26 @@ def collect(con, since=None):
             "file_list": file_list,
             "comp": [round(c, 4) for c in r["comp"]],
             "alt": round(r["alt"], 4),
+            # [dimension, name, USD], dearest first: "skill", "plugin" or
+            # "mcp". A request can carry all three (a plugin's skill calling
+            # its MCP server), so the dimensions overlap and are never summed.
+            "attr": sorted(([d, n, round(c, 6)] for (d, n), c
+                            in r["attr"].items() if c > 0),
+                           key=lambda a: (-a[2], a[0], a[1])),
+            "turn_ms": turn_ms.get(r["id"]) or None,
+            "fails": sorted(([k, n] for k, n in
+                             (turn_fails.get(r["id"]) or {}).items()),
+                            key=lambda kv: (-kv[1], kv[0])),
+            # A prompt in a background session (sessions.session_kind 'bg')
+            # was not typed into a conversation anyone was watching; it is
+            # labelled so even when the turn itself carries no other kind.
+            "pkind": r.get("pkind") or (
+                BACKGROUND_KIND if session_meta.get(r["session"], {}).get(
+                    "skind") in BACKGROUND_SESSION_KINDS else None),
+            "folded": sorted(([k, n] for k, n in
+                              (folded_kinds.get(r["id"]) or {}).items()),
+                             key=lambda kv: (-kv[1], kv[0])),
+            "rq": details.get(r["id"]),
         }
         title = session_title.get(r["session"])
         if title and title != project:
@@ -1143,9 +1763,19 @@ def collect(con, since=None):
     PROVIDERS.clear()
     PROVIDERS.update(providers)
 
-    blocks, burn = compute_blocks(con, factors=factors)
+    blocks, burn = compute_blocks(con, factors=factors, fill_rates=fill_rates)
     subagent_ttl = subagent_cache_ttl(con)
+    models_seen = {m["model"] for r in out_rows for m in r["models"]
+                   if m["model"]}
     EXTRAS.update({
+        "cli_cost": cli,
+        "cli_filled": {m: dict(v) for m, v in CLI_FILLED.items()},
+        "pricing_check": pricing_check(con, cli),
+        "side": side_requests(con, since),
+        "hooks": session_hooks(con, since),
+        "pr_links": pr_links(con),
+        "web_search_sessions": web_search_sessions(con, since),
+        "model_status": model_status(models_seen),
         "ctx": ctx_series,
         "agent_spans": agent_spans(con, since),
         "session_cache": per_session_cache,
@@ -1161,6 +1791,31 @@ def collect(con, since=None):
     return out_rows, current_window(blocks)
 
 
+def web_search_sessions(con, since=None):
+    """session_id -> WebSearch tool calls, for the sessions that made any."""
+    sql, args = _since_clause(
+        "SELECT session_id, COUNT(*) FROM tool_calls "
+        "WHERE session_id IS NOT NULL AND tool_name = ?", since,
+        (WEB_SEARCH_TOOL,))
+    return dict(con.execute(sql + " GROUP BY session_id", args))
+
+
+def pr_links(con):
+    """session_id -> [[url, "repo#number"], ...] for the PRs a session
+    opened or worked on. Only http(s) URLs: the page turns these into links,
+    and a `javascript:` one would be a script the transcript planted."""
+    out = defaultdict(list)
+    for sid, url, number, repo, _ in con.execute(
+            "SELECT session_id, url, number, repo, ts FROM pr_links "
+            "ORDER BY session_id, ts, url"):
+        if not url or not str(url).lower().startswith(("https://", "http://")):
+            continue
+        label = (f"{repo}#{number}" if repo and number is not None
+                 else f"#{number}" if number is not None else url)
+        out[sid].append([url, label])
+    return dict(out)
+
+
 def session_rows(out_rows, redact=False):
     """One row per session, aggregated from the prompt rows being embedded.
 
@@ -1172,6 +1827,10 @@ def session_rows(out_rows, redact=False):
     meta = EXTRAS.get("session_meta") or {}
     titles = EXTRAS.get("session_title") or {}
     ttl = EXTRAS.get("subagent_ttl") or {}
+    cli = EXTRAS.get("cli_cost") or {}
+    hooks = EXTRAS.get("hooks") or {}
+    prs = EXTRAS.get("pr_links") or {}
+    searched = EXTRAS.get("web_search_sessions") or {}
     acc = {}
     for r in out_rows:
         sid = r.get("session")
@@ -1241,6 +1900,32 @@ def session_rows(out_rows, redact=False):
             "miss_cost": round(c.get("miss_cost", 0.0), 6),
             "subagent_ttl": ttl.get(sid),
             "first_prompt_text": "" if redact else (s["first_text"] or "")[:400],
+            # Claude Code's own running total for the whole session (its
+            # cost-state record), beside the estimate above, which covers
+            # only the prompts on the page. It is a lower bound - a run that
+            # exited without writing a record is missing from every later
+            # total - and `cli_part` (hasUnknownModelCost) means part of it
+            # is the CLI's fallback-rate guess for a model it cannot price.
+            "cli_cost": (round(cli[sid]["cost"], 4)
+                         if sid in cli and cli[sid]["cost"] is not None
+                         else None),
+            "cli_part": 1 if cli.get(sid, {}).get("partial") else 0,
+            "entry": m.get("entry"),
+            "skind": m.get("skind"),
+            "account": m.get("account"),
+            "parent": m.get("parent"),
+            "via": m.get("via"),
+            "hooks": (hooks.get(sid) or [0, 0])[0],
+            "hook_err": (hooks.get(sid) or [0, 0])[1],
+            "prs": prs.get(sid) or [],
+            # 1 when Claude Code's figure is above this page's estimate and
+            # the session used WebSearch, whose own model requests only the
+            # CLI and telemetry ever see: the page says that is the likely
+            # reason, in words, rather than putting a number on it.
+            "ws_gap": 1 if (sid in cli and cli[sid]["cost"] is not None
+                            and searched.get(sid)
+                            and cli[sid]["cost"] > s["cost"]
+                            * (1 + CLI_GAP_TOLERANCE)) else 0,
         })
     out.sort(key=lambda s: (s["start"] or ""), reverse=True)
     return out
@@ -1299,7 +1984,24 @@ COLUMNS = ("ts", "project", "kind", "text", "models", "tools", "agents",
            "max_tokens_stops", "web_searches", "peak_ctx", "misses",
            "cache_miss_cost", "tool_attrib",
            # v3
-           "skills")
+           "skills",
+           # v4 (schema v11): cost by skill/plugin/MCP server, the CLI's turn
+           # timer, turns that ended badly, who spoke, and request detail.
+           # All sparse - empty on most rows - and sent as 0 when empty on
+           # every row (the "nothing to carry" sentinel title/conv use).
+           "attr", "turn_ms", "fails", "pkind", "folded", "rq")
+
+# compact()'s optional columns: sent as 0 when no row has anything in them.
+SPARSE_COLUMNS = ("title", "conv")
+# The v4 columns are empty on almost every row, so a dense array of them would
+# be mostly nulls; they go out as [row index, value] pairs instead (or 0 when
+# there are none), and rehydrate() spreads them back over the rows.
+PAIR_COLUMNS = ("attr", "turn_ms", "fails", "pkind", "folded", "rq")
+
+
+def _absent(v):
+    """None or an empty list. Not falsiness: a string-table index can be 0."""
+    return v is None or (isinstance(v, list) and not v)
 
 # Column order of the `sessions` and `ctx` tables, which go out in the same
 # column-oriented form as the rows and against the same string table. The
@@ -1309,12 +2011,22 @@ SESSION_COLUMNS = ("id", "title", "project", "kind", "start", "end",
                    "prompts", "calls", "cost", "est", "out", "inp", "cr",
                    "cw", "hit", "models", "switches", "effort", "compactions",
                    "peak_ctx", "misses", "miss_cost", "subagent_ttl",
-                   "first_prompt_text")
+                   "first_prompt_text",
+                   # v11
+                   "cli_cost", "cli_part", "entry", "skind", "account",
+                   "parent", "via", "hooks", "hook_err", "prs", "ws_gap")
+# The v11 session columns are blank on any install whose CLI predates them,
+# so a column with nothing in it costs one 0 rather than a row of nulls.
+SESSION_SPARSE_COLS = ("cli_cost", "cli_part", "entry", "skind", "account",
+                       "parent", "via", "hooks", "hook_err", "prs", "ws_gap")
+SESSION_STR_COLS = ("id", "title", "project", "kind", "effort",
+                    "subagent_ttl", "entry", "skind", "account", "parent",
+                    "via")
 
 # What one point of the context series means once rehydrated. The wire form
 # is smaller than this (see compact_ctx); the template puts it back.
 CTX_COLUMNS = ("session", "t", "ctx", "cr", "cw", "model", "miss", "cause",
-               "event", "turn", "tools", "terr")
+               "event", "turn", "tools", "terr", "tl")
 
 # One subagent run: when it started, when its last request landed, and what it
 # was. See agent_spans().
@@ -1387,19 +2099,35 @@ def compact(out_rows, strings=None):
         cols["comp"].append(r["comp"])
         cols["alt"].append(r["alt"])
         cols["title"].append(r.get("title"))
-    if not any(cols["title"]):
-        cols["title"] = 0          # nothing to carry; the reader treats it as absent
-    if not any(cols["conv"]):
-        cols["conv"] = 0
+        cols["attr"].append([[sid(d), sid(n), c]
+                             for d, n, c in r.get("attr") or ()])
+        cols["turn_ms"].append(r.get("turn_ms"))
+        cols["fails"].append([[sid(k), n] for k, n in r.get("fails") or ()])
+        cols["pkind"].append(sid(r.get("pkind")))
+        cols["folded"].append([[sid(k), n] for k, n in r.get("folded") or ()])
+        rq = r.get("rq")
+        cols["rq"].append(None if not rq else [
+            rq["think_ms"], rq["iter_n"], rq["iter_max"],
+            [[sid(a), sid(b), n] for a, b, n in rq["sub"]],
+            [sid(a) for a in rq["adv"]]])
+    for k in SPARSE_COLUMNS:
+        if not any(cols[k]):
+            cols[k] = 0    # nothing to carry; the reader treats it as absent
+    for k in PAIR_COLUMNS:
+        cols[k] = [[i, v] for i, v in enumerate(cols[k]) if not _absent(v)] or 0
     return cols, sid.out
 
 
-def compact_table(records, columns, strings, str_cols=(), list_str_cols=()):
+def compact_table(records, columns, strings, str_cols=(), list_str_cols=(),
+                  sparse_cols=()):
     """A list of dicts as {n, cols} against the shared string table.
 
     Same trick the prompt rows use: the key names go out once instead of once
     per record, and anything repeated (a project, a model id) goes out as an
     index. `str_cols` are interned scalars; `list_str_cols` are lists of them.
+    A column in `sparse_cols` with nothing in it on any record (None, an
+    empty list or 0 throughout) goes out as 0, which the reader takes as
+    null on every record.
     """
     cols = {k: [] for k in columns}
     for rec in records:
@@ -1412,7 +2140,18 @@ def compact_table(records, columns, strings, str_cols=(), list_str_cols=()):
             elif isinstance(v, bool):
                 v = 1 if v else 0
             cols[k].append(v)
+    for k in sparse_cols:
+        if all(_absent(v) or v == 0 for v in cols[k]):
+            cols[k] = 0
     return {"n": len(records), "cols": cols}
+
+
+def _trim_nulls(a):
+    """`a` without its trailing Nones; the reader treats a missing tail as
+    null. Most tool calls report no duration, so this is most of `tl`."""
+    while a and a[-1] is None:
+        a.pop()
+    return a
 
 
 def compact_ctx(points, strings):
@@ -1438,6 +2177,11 @@ def compact_ctx(points, strings):
     results and the run lengths are short, so a plain array of small integers
     beats every encoding worth the code.
 
+    `tl`, the per-tool breakdown, is sparse too - [index, [[name, calls,
+    failed, ms, bytes], ...]] only where `tools` is non-zero - with the name
+    interned, since a session calls the same handful of tools thousands of
+    times. Rehydrated, a point with no tool calls has an empty list.
+
     The result is a fifth of the size and rehydrates to exactly the same
     array of objects it would have without any of this.
     """
@@ -1445,12 +2189,13 @@ def compact_ctx(points, strings):
     t0 = next((p[1] for p in points if p[1] is not None), 0)
     cols = {"t": [], "ctx": [], "cr": [], "cw": [], "tools": []}
     runs = {"session": [], "model": []}
-    sparse = {"miss": [], "cause": [], "event": [], "turn": [], "terr": []}
+    sparse = {"miss": [], "cause": [], "event": [], "turn": [], "terr": [],
+              "tl": []}
     prev_t = t0
     last = object()
     last_session, last_model = last, last
     for i, (sid_, t, ctx, cr, cw, model, miss, cause, event, turn, n_tools,
-            n_terr) in enumerate(points):
+            n_terr, tool_list) in enumerate(points):
         # A request whose timestamp would not parse keeps the previous point's
         # time rather than inventing one; the series is a curve, not a clock.
         t = prev_t if t is None else t
@@ -1476,6 +2221,9 @@ def compact_ctx(points, strings):
             sparse["turn"].append(i)
         if n_terr:
             sparse["terr"].append([i, n_terr])
+        if tool_list:
+            sparse["tl"].append([i, [_trim_nulls([strings(a[0])] + list(a[1:]))
+                                     for a in tool_list]])
     return {"n": n, "t0": t0, "cols": cols, "runs": runs, "sparse": sparse}
 
 
@@ -1562,6 +2310,108 @@ def insights_report():
     return "file:" + pathname2url(os.path.abspath(path))
 
 
+def cleanup_period(paths=None):
+    """(cleanupPeriodDays, the file that set it) - (None, None) when unset.
+
+    Read from the user's settings.json and then the managed settings files,
+    later files winning, which is the order Claude Code applies them in.
+    """
+    if paths is None:
+        paths = ([os.path.join(sources.primary_dir(), "settings.json")]
+                 + pricing.managed_settings_paths())
+    days = src = None
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        v = data.get("cleanupPeriodDays") if isinstance(data, dict) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            days, src = v, path
+    return days, src
+
+
+def retention_status(con, paths=None):
+    """How many of this machine's sessions have lost their transcript.
+
+    Claude Code deletes transcripts older than cleanupPeriodDays (30 by
+    default). The rows already ingested stay, but a session whose file is
+    gone can never be re-parsed - and a re-parse is how every repair in this
+    project reaches old data. Only sessions read from the primary ~/.claude
+    count: a remote host's cache and an extra directory have their own
+    lifetimes, which this machine's setting says nothing about.
+    """
+    days, src = cleanup_period(paths)
+    local = missing = 0
+    for (path,) in con.execute(
+            "SELECT transcript_path FROM sessions "
+            "WHERE COALESCE(source_label, '') = '' "
+            "AND transcript_path IS NOT NULL AND transcript_path != ''"):
+        local += 1
+        if not os.path.exists(path):
+            missing += 1
+    sweeps, swept = con.execute(
+        "SELECT COUNT(*), SUM(COALESCE(value, 0)) FROM session_events "
+        "WHERE kind = ?", (RETENTION_SWEEP_KIND,)).fetchone()
+    return {"days": DEFAULT_CLEANUP_DAYS if days is None else days,
+            "set_in": os.path.basename(src) if src else None,
+            "local": local, "missing": missing,
+            "sweeps": sweeps or 0, "swept": swept or 0}
+
+
+def retention_notice(rt):
+    """The notice-bar sentence for retention_status(), or None."""
+    if not rt or not (rt["missing"] or rt["swept"]):
+        return None
+    days = rt["days"]
+    at_default = days == DEFAULT_CLEANUP_DAYS
+    bits = []
+    if rt["missing"]:
+        bits.append(
+            f"{rt['missing']:,} of this machine's {rt['local']:,} session(s) "
+            "no longer have a transcript on disk - Claude Code deletes "
+            f"transcripts older than cleanupPeriodDays ({days:g} days"
+            + (", the default" if at_default and not rt["set_in"] else "")
+            + "). Their rows stay here, but they can no longer be re-parsed "
+            "or repaired.")
+    if rt["swept"]:
+        bits.append(f"Claude Code's cleanup has deleted {rt['swept']:,} "
+                    "transcript(s) since it was first seen doing so.")
+    if at_default:
+        bits.append('To keep transcripts longer, set "cleanupPeriodDays" '
+                    "(for example 365) in ~/.claude/settings.json.")
+    return " ".join(bits)
+
+
+def cli_filled_notice(filled):
+    if not filled:
+        return None
+    usd = sum(f["usd"] for f in filled.values())
+    rows = sum(f["rows"] for f in filled.values())
+    text = (f"{rows:,} prompt(s) on model(s) this project cannot price "
+            f"({', '.join(sorted(filled))}) carry ${usd:,.2f} from Claude "
+            "Code's own per-session figure instead of $0.00, shared out "
+            "across each session's prompts by tokens, so the per-prompt "
+            "split is an estimate.")
+    if any(f.get("fallback") for f in filled.values()):
+        text += (" Claude Code had no rate of its own for some of these "
+                 "either and priced them at a fallback rate, so that part "
+                 "is its estimate, not a bill.")
+    return text
+
+
+def pricing_check_notice(check):
+    if not check:
+        return None
+    parts = [f"pricing for {c['model']} disagrees with Claude Code's own "
+             f"figure by {abs(c['pct']):g}% across {c['sessions']} recent "
+             f"session(s) (estimate ${c['est']:,.2f}, Claude Code "
+             f"${c['cli']:,.2f})" for c in check]
+    return ("The rate table may be stale: " + "; ".join(parts)
+            + ". Check pricing.py against the published rates.")
+
+
 def embed_json(payload):
     """Serialise `payload` for pasting inside an HTML <script> element.
 
@@ -1586,7 +2436,7 @@ def embed_json(payload):
 
 def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
           conversations_n=DEFAULT_CONVERSATIONS, check_receiver=True,
-          db_path=None):
+          db_path=None, out_dir=None, settings_paths=None):
     """Render dashboard.html (and refresh index.html).
 
     max_rows caps how many prompts are embedded, newest first - the payload is
@@ -1598,7 +2448,14 @@ def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
     newest prompts (0 disables; forced off by redact, since a page is nothing
     but prompt text). check_receiver=False skips the self-probe - the receiver
     passes it, because the receiver is the process holding the port.
+
+    out_dir writes dashboard.html, index.html and conversations/ there
+    instead of beside this file (--out), which also keeps the build clear of
+    the receiver's once-a-minute rewrite. settings_paths overrides where
+    cleanupPeriodDays is read from (tests).
     """
+    output = (os.path.join(os.path.abspath(out_dir), "dashboard.html")
+              if out_dir else OUTPUT)
     own = con is None
     if own:
         resolved = db.resolve_path(db_path)
@@ -1632,9 +2489,8 @@ def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
         subscription = (bool(PROVIDERS.get(pricing.ANTHROPIC))
                         or not third_party)
 
-        out_dir = os.path.dirname(os.path.abspath(OUTPUT))
         conv = conversations.write_pages(
-            con, out_dir, out_rows,
+            con, os.path.dirname(output), out_rows,
             limit=0 if redact else (conversations_n or 0), redact=redact)
         if conv.get("skipped_missing"):
             notices.append(
@@ -1658,6 +2514,12 @@ def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
                 f"{otel_redacted:,} prompt(s) show \"{db.REDACTED_PROMPT}\": "
                 "only telemetry recorded them, and it withholds prompt text "
                 "unless OTEL_LOG_USER_PROMPTS=1 is set.")
+
+        for note in (cli_filled_notice(EXTRAS.get("cli_filled")),
+                     pricing_check_notice(EXTRAS.get("pricing_check")),
+                     retention_notice(retention_status(con, settings_paths))):
+            if note:
+                notices.append(note)
 
         sessions = session_rows(out_rows, redact)
         points, ctx_dropped = ctx_points([s["id"] for s in sessions])
@@ -1689,9 +2551,8 @@ def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
             "cols": cols,
             "sessions": compact_table(
                 sessions, SESSION_COLUMNS, strings,
-                str_cols=("id", "title", "project", "kind", "effort",
-                          "subagent_ttl"),
-                list_str_cols=("models",)),
+                str_cols=SESSION_STR_COLS, list_str_cols=("models",),
+                sparse_cols=SESSION_SPARSE_COLS),
             "ctx": compact_ctx(points, strings),
             "ctx_truncated": bool(ctx_dropped),
             "agent_spans": compact_table(
@@ -1716,6 +2577,16 @@ def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
             # this is null.
             "insights_report": None if redact else insights_report(),
             "cost_basis": EXTRAS.get("cost_basis"),
+            # Managed modelPricing: the organisation's contracted rates, which
+            # Claude Code bills at and the estimates here then use too. The
+            # file names only - they are system paths, not the user's.
+            "managed_pricing": ([os.path.basename(p) for p in
+                                 pricing.MANAGED_STATE["paths"]] or True)
+                               if pricing.managed_pricing_active() else None,
+            "model_status": EXTRAS.get("model_status") or {},
+            "side": EXTRAS.get("side"),
+            "cli_filled": EXTRAS.get("cli_filled") or {},
+            "pricing_check": EXTRAS.get("pricing_check") or [],
             "conversations": conv.get("count", 0),
             # How many prompts hold a share of a CLI-reported session total
             # instead of a figure worked out from the rate table. It used to
@@ -1733,7 +2604,11 @@ def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
             # Dearest first.
             "unpriced": [
                 {"model": m, "rows": e["rows"], "tokens": e["tokens"],
-                 "provider": e.get("provider")}
+                 "provider": e.get("provider"),
+                 # Requests counted at $0.00, and those given a share of
+                 # Claude Code's own figure instead (fill_from_cli_cost).
+                 "uncosted": e["uncosted_rows"],
+                 "filled": e.get("filled_rows", 0)}
                 for m, e in sorted(unpriced_models().items(),
                                    key=lambda kv: -kv[1]["tokens"])
             ],
@@ -1745,14 +2620,16 @@ def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
         # receiver rewrites it about once a minute, and the documented setup
         # has the user running a build by hand at the same time. A fixed
         # "<path>.tmp" is a name both processes open.
-        conversations.atomic_write(OUTPUT, html)
+        conversations.atomic_write(output, html)
     finally:
         if own:
             con.close()
     # The landing page is rebuilt alongside the dashboard so a single
     # bookmark always reaches every report, however many digests pile up.
-    index = report_index.build(redact=redact)
-    result = {"rows": len(out_rows), "output": OUTPUT, "index": index}
+    index = report_index.build(redact=redact,
+                               base=os.path.dirname(output) if out_dir
+                               else None)
+    result = {"rows": len(out_rows), "output": output, "index": index}
     if truncated:
         result["truncated"] = truncated
         print(f"NOTE: embedded the newest {len(out_rows):,} of {total:,} "
@@ -1764,7 +2641,7 @@ def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
     if conv.get("count"):
         result["conversations"] = conv["count"]
         result["conversations_dir"] = conv["dir"]
-    if check_receiver and receiver_running():
+    if check_receiver and not out_dir and receiver_running():
         result["receiver_running"] = True
         print("NOTE: a receiver is running on 127.0.0.1:4318. It rebuilds "
               "dashboard.html on its own; restart it to pick up code changes.",
@@ -1795,12 +2672,18 @@ def parse_args(argv=None):
     ap.add_argument("--db", metavar="PATH", default=None,
                     help="metrics database to read (default: $CLAUDE_LENS_DB, "
                          "the \"db\" key in sources.json, then metrics.db)")
+    ap.add_argument("--out", metavar="DIR", default=None,
+                    help="write dashboard.html, index.html and "
+                         "conversations/ into DIR instead of beside this "
+                         "script (created if missing)")
     return ap.parse_args(argv)
 
 
 if __name__ == "__main__":
     _args = parse_args()
+    if _args.out:
+        os.makedirs(_args.out, exist_ok=True)
     print(json.dumps(build(max_rows=_args.max_rows,
                            redact=_args.no_prompt_text,
                            conversations_n=_args.conversations,
-                           db_path=_args.db), indent=2))
+                           db_path=_args.db, out_dir=_args.out), indent=2))
