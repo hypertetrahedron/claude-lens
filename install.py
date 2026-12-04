@@ -35,6 +35,7 @@ import datetime
 import json
 import ntpath
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -436,7 +437,9 @@ def receiver_args(port, db):
         # An absolute path in either spelling is left as given: task_xml()
         # writes a Windows task, and its unit test runs on Linux too, where
         # os.path would read "C:\x" as relative and prefix the cwd.
-        absolute = os.path.isabs(db) or ntpath.isabs(db)
+        # posixpath too: from Python 3.13, Windows no longer counts a rooted
+        # path without a drive ("/data/m.db") as absolute.
+        absolute = posixpath.isabs(db) or ntpath.isabs(db)
         out += ["--db", db if absolute else os.path.abspath(db)]
     return out
 
