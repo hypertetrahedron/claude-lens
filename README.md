@@ -697,7 +697,8 @@ calendar covers exactly that range; under "All" it covers the last 26 weeks.
 Rows that came from a transcript carry no cost — Claude Code only reports one
 over OTel — so their cost is estimated from the table in `pricing.py` and
 shown with a `~` prefix. Live rows use the CLI's own figure and are never
-re-estimated. A model with no entry is **named on the page and counted as
+re-estimated, with one exception: a third-party model behind a gateway, which
+the CLI cannot price (see [Third-party models](#third-party-models)). A model with no entry is **named on the page and counted as
 $0.00 deliberately**; an unknown cost is not a zero cost.
 
 Ids match a table key by prefix, but only at a boundary: a date or a `[1m]`
@@ -714,10 +715,10 @@ request rather than the model, so `cost_at(long_prompt=True)` applies it:
 | | What it does | Applies to |
 |---|---|---|
 | Promotion (`INTRO_PRICES`) | A rate that expires on a date, applied only when the request's timestamp is before it | First-party only — a promotion on the Anthropic API says nothing about a marketplace's rate card. Empty today: Claude Sonnet 5's $2/$10 lived here until the September 2026 rise was cancelled and the rate became permanent |
-| Fast mode (`FAST_PRICES`) | 2x list for requests the transcript recorded as `usage.speed = "fast"` | Claude Fable 5.2 ($16/$80), Opus 5.5 ($8/$40) and Opus 5, Anthropic provider only — fast mode is not offered on Bedrock, Vertex or Foundry. Opus 4.8 keeps its entry for requests made before it lost fast mode on 2026-11-30 |
+| Fast mode (`FAST_PRICES`) | 2x list for requests the transcript recorded as `usage.speed = "fast"` | Claude Fable 5.2 and Mythos 5.2 ($16/$80), Opus 5.6 and 5.5 ($8/$40) and Opus 5, Anthropic provider only — fast mode is not offered on Bedrock, Vertex or Foundry. Opus 4.8 keeps its entry for requests made before it lost fast mode on 2026-11-30 |
 | Data residency (`GEO_PREMIUM_MULT`) | 1.1x input and output when a request pinned inference to a geography (`usage.inference_geo = "us"`) | Models that support pinning — Opus 4.6 / Sonnet 4.6 and later, first-party only |
 | Long prompt (`LONG_PROMPT_MULT`) | 5x input and output when one request's whole prompt — uncached input plus cache reads plus cache writes — is over 100K tokens | Claude Haiku 5.5: $0.10/$0.50 up to 100K, $0.50/$2.50 beyond. Decided per request, so every query that sums requests before pricing them also groups by `LONG_PROMPT_SQL`; a hundred short prompts never add up to a long one |
-| Cache read (`CACHE_READ_MULT_BY_MODEL`) | A per-model multiple of the input rate, default 0.1 | Claude Fable 5.1 / 5.2 and Claude Mythos 5.1 / 5.2 read cache at **0.025x** — $0.25/MTok against a $10 input rate, $0.20 against $8. On a cache-heavy agent, using 0.1x there overstates the bill fourfold. Claude Opus 5.5 and Sonnet 5.5 read at **0.05x** ($0.20 against $4, $0.10 against $2) |
+| Cache read (`CACHE_READ_MULT_BY_MODEL`) | A per-model multiple of the input rate, default 0.1 | Claude Fable 5.1 / 5.2 and Claude Mythos 5.1 / 5.2 read cache at **0.025x** — $0.25/MTok against a $10 input rate, $0.20 against $8. On a cache-heavy agent, using 0.1x there overstates the bill fourfold. Claude Opus 5.6 / 5.5 and Sonnet 5.6 / 5.5 read at **0.05x** ($0.20 against $4, $0.10 against $2) |
 
 The cache multipliers apply to whichever input rate came out of the others,
 so a fast-mode cache read costs a tenth of the *fast* input rate, not of
@@ -772,6 +773,55 @@ Everything above is overridable in `pricing.local.json` without editing the
 table — per-provider rates, `cache_read_mult`, `fast_prices`,
 `unsplit_cache_multiplier` and deployment-ARN `model_aliases`.
 `pricing.example.json` documents the shape and is the file to copy.
+
+## Third-party models
+
+Claude Code can run other vendors' models through an LLM gateway such as
+OpenRouter, named `vendor/model` (`openai/gpt-6.3-astra`). It has no rate for
+them, so the cost it reports is an Opus rate applied to somebody else's
+tokens. On one real machine that was 100 times too high for a DeepSeek model
+and a third too low for a GPT one. The dashboard keeps that figure in
+`cost_usd` but does not use it. Each request's cost is, in order:
+
+1. **OpenRouter's actual charge**, if you have fetched it.
+2. **An estimate** (`~`) from the gateway's prices: by exact model id
+   (`:free` and `:batch` are separate products), at the price in force that
+   day, with prompt-size and time-of-day tiers.
+3. **$0.00, with the model named** in the notice bar, if there is no price.
+
+Two commands get the data. Neither runs on its own:
+
+```
+python openrouter.py prices             # public price list; no key needed
+python openrouter.py charges --dry-run  # how many requests have no charge yet
+python openrouter.py charges            # look them up
+```
+
+`prices` writes `openrouter-prices.json` (gitignored). It records the date a
+price was first seen and adds an entry only when one changes, so run it now
+and then: a request older than the first entry uses that entry. Keep the
+file - past prices cannot be downloaded again. A running receiver picks the
+new prices up by itself.
+
+`charges` sends your OpenRouter request ids to OpenRouter under your API key.
+The key is read from the `OPENROUTER_API_KEY` environment variable and never
+stored. Each request is looked up once; one OpenRouter has no record of is
+tried three times. `--limit N` does the newest N.
+
+To set a price yourself, use `pricing.local.json`, which wins over the
+downloaded list. The provider is `openrouter`, or `gateway` for any other
+gateway (whose prices are never guessed from OpenRouter's):
+
+```json
+{"prices": {"openrouter": {"acme/model-1":
+    {"input": 1.0, "output": 4.0, "cache_read": 0.1}}}}
+```
+
+The **Gateway spend** tile totals these requests; hover it for each model and
+the host that served it. Gateway requests are left out of the 5-hour blocks,
+since they do not count toward a Claude subscription's limits. Claude models
+reached through OpenRouter are routed the same way but keep Claude Code's
+figure, which is right for them.
 
 ## Bedrock and Vertex
 
@@ -1221,11 +1271,13 @@ before their transcript was read.
 | `conversations.py` | Per-prompt conversation pages rendered from the transcripts |
 | `digest.py` | Weekly digest with collision-proof filenames (`--db`) |
 | `template.html` | Dashboard UI (no external deps) |
+| `openrouter.py` | OpenRouter price list and per-request charges (`prices`, `charges`) |
 | `db.py` / `pricing.py` | Storage / pricing, model-id canonicalisation |
 | `pricing.example.json` | Template for `pricing.local.json` rate + alias overrides |
 | `check_live.py` | Diagnostic: recent live rows + fill rates for the live-only columns (`--db`) |
 | `test_sources.py` | Test suite (discovery, ingest, pricing, payload, template wiring) |
 | `test_pricing.py` | Test suite (rates, cache multipliers, fast mode, retirement, overrides) |
+| `test_openrouter.py` | Test suite (price history, charge lookup; no network) |
 | `test_receiver.py` | Test suite (OTel attribute mapping, dirty fingerprint, SessionEnd hook) |
 | `test_build.py` | Test suite (payload contract, cache misses, blocks, conversation pages, digest) |
 | `test_ingest.py` | Test suite (transcript parsing, schema migrations, merge rules) |
@@ -1348,6 +1400,9 @@ What schema v11's data shows on the page:
 - **Fixed overhead tile** — the tool-use system prompt Claude Code re-sends on
   every request, estimated per model and summed to tokens and cost. Global,
   not filter-scoped, and hidden outright when there is nothing to show.
+- **Gateway spend tile** — requests served through a gateway, whose cost is
+  already inside the Cost tile. Global, not filter-scoped, and hidden when
+  there are none. See [Third-party models](#third-party-models).
 - **Cost-basis badge** — next to the Cost tile, "list prices" / "contracted
   rates" / "mixed" when the OTel rows say which (see
   [List price or your price](#list-price-or-your-price)).
@@ -1591,6 +1646,7 @@ add a changelog line in `db.py` and below.
 | 9 | Repairs two columns live telemetry had been overwriting, and indexes two hot lookups. OTel wrote the subagent *type* into `agent_name`, where a transcript writes the CLI's agentId — the only value that joins the `agents` table — so a live machine lost every subagent span, resolved model and description. `agent_name` now fills rather than replaces, the receiver stops sending the type (`query_source` already carries it as `agent:builtin:<type>`), and OTel rows holding a type are cleared so a re-parse restores the id. OTel rows written before the cache-TTL fix stored `0`/`0` for the 5m/1h split; zero is a value `COALESCE` keeps, so no re-parse could correct them and the writes were billed at the unsplit 1h multiplier — those are reset to NULL and refilled. Adds `idx_tool_session` and `idx_prompts_session`. Clears `ingest_state` |
 | 10 | No column change. Usage in sessions started by another agent ("peer" turns, no human prompt) is attributed to the latest prompt instead of dropped - 1,031 requests on one real machine, with every human-started session unchanged; tool calls fill `prompt_id`/`session_id`/`ts`/`agent_name` on conflict, so a live subagent call gets the transcript's agent id (and file-history recovery can run for live sessions); OTel's `<REDACTED>` prompt text is replaced by the transcript's; prompts adopt their session's project, so one session reached through two spellings of its cwd is no longer split; migrations run one locked transaction per step. Clears `ingest_state` to backfill |
 | 11 | What CLIs up to 2.1.334 record. `api_requests` gains `web_search_requests`, `requested_model`, `advisor_model`, `thinking_ms`, `iterations`, `shape_hash`, `parent_agent_id`, `skill`, `plugin`, `mcp_server` and `mcp_tool` (all fill-only against an OTel row); `sessions` gains `custom_title`, `ai_title`, `account_uuid`, `org_uuid`, `parent_session_id`, `derived_via`, `session_kind` and `ccr_session_id`; `agents` gains `duration_ms`, `tool_uses` and `total_tokens`; `tool_calls` gains `request_id`. New tables `cli_cost` (the transcript's `cost-state`: Claude Code's own session total) and `pr_links`. Worktree sessions are folded into their repository's project in place. Clears `ingest_state` to backfill |
+| 12 | Third-party models behind a gateway. `api_requests` gains `upstream` (the host that served the request, transcript only), and `provider` is corrected in place to `openrouter` or `gateway`. New table `request_charges` (what OpenRouter charged per request). `cost_usd` is untouched. Clears `ingest_state` to backfill |
 
 ## Known limitations
 
@@ -1625,8 +1681,12 @@ add a changelog line in `db.py` and below.
 - A remote parked by backoff stays stale until its retry window opens; run
   `--remote HOST` explicitly (or check `--remote-status`) if that is a
   surprise.
+- Estimates for third-party models use one list price per model, while
+  OpenRouter bills whichever host served the request. They also miss
+  web-search fees on requests only telemetry saw. `openrouter.py charges`
+  has neither problem.
 - Costs for backfilled rows are estimates (`~` prefix); live rows use the
-  CLI's own figure. Keep `pricing.py` current as models change, and put local
+  CLI's own figure, except for third-party models. Keep `pricing.py` current as models change, and put local
   corrections — a region's Bedrock rate card, a deployment-ARN mapping — in
   `pricing.local.json` rather than editing the table. Any model with no rate
   is named on the page and counted as $0.00 rather than guessed at.

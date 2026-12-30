@@ -1681,6 +1681,9 @@ class TemplateWiring(unittest.TestCase):
         self.assertIn("function renderErrorsTile", self.html)
         self.assertIn("function renderBaselineTile", self.html)
         self.assertIn("function renderOverheadTile", self.html)
+        self.assertIn("function renderGatewayTile", self.html)
+        self.assertIn('id="tile-gateway"', self.html)
+        self.assertIn("\nrenderGatewayTile();", self.html)
         self.assertIn("DATA.baseline", self.html)
         self.assertIn("DATA.overhead", self.html)
 

@@ -1615,7 +1615,8 @@ class DigestWeek(Fixture):
         self.assertEqual(sum(t[1] for t in early["tools"]), 1)
 
 
-GATEWAY = "deepseek/deepseek-v4-pro"      # a model pricing.py cannot price
+UNKNOWN = "claude-opus-9"             # a Claude model newer than the table
+GATEWAY = "deepseek/deepseek-v4-pro"  # another vendor's, through a gateway
 
 
 def pairs(col, n):
@@ -1683,24 +1684,24 @@ class CliCostFill(Fixture):
             db.upsert_prompt(self.con, pid, "sess-g", "pg", ts(when), pid,
                              "jsonl", 0, None, "human")
         db.insert_requests_jsonl(self.con, [
-            request("g1", "pg1", "sess-g", ts(40), GATEWAY, input_tokens=900,
+            request("g1", "pg1", "sess-g", ts(40), UNKNOWN, input_tokens=900,
                     output_tokens=100, skill="house-style"),
-            request("g2", "pg2", "sess-g", ts(42), GATEWAY, input_tokens=2500,
+            request("g2", "pg2", "sess-g", ts(42), UNKNOWN, input_tokens=2500,
                     output_tokens=500),
             request("g3", "pg1", "sess-g", ts(41), OPUS, input_tokens=100,
                     output_tokens=10),
         ])
         self.con.commit()
 
-    def _record(self, gateway_tokens=4000, gateway_usd=0.8):
-        usage = {GATEWAY: {"inputTokens": gateway_tokens - 600,
+    def _record(self, model_tokens=4000, model_usd=0.8):
+        usage = {UNKNOWN: {"inputTokens": model_tokens - 600,
                            "outputTokens": 600, "cacheReadInputTokens": 0,
-                           "cacheCreationInputTokens": 0, "costUSD": gateway_usd},
+                           "cacheCreationInputTokens": 0, "costUSD": model_usd},
                  OPUS: {"inputTokens": 100, "outputTokens": 10,
                         "costUSD": 0.001}}
         # has_unknown=1: what the CLI writes when a session used a model it
-        # has no rate for, as every gateway model is.
-        db.upsert_cli_cost(self.con, [("sess-g", gateway_usd + 0.001,
+        # has no rate for.
+        db.upsert_cli_cost(self.con, [("sess-g", model_usd + 0.001,
                                        json.dumps(usage), 1, 2, 3, 0, 0, 1,
                                        None, "jsonl")])
         self.con.commit()
@@ -1708,14 +1709,14 @@ class CliCostFill(Fixture):
     def test_unpriced_rows_take_their_share_by_tokens(self):
         self._record()
         by_id, _, _ = self.collect()
-        g1 = next(m for m in by_id["pg1"]["models"] if m["model"] == GATEWAY)
-        g2 = next(m for m in by_id["pg2"]["models"] if m["model"] == GATEWAY)
+        g1 = next(m for m in by_id["pg1"]["models"] if m["model"] == UNKNOWN)
+        g2 = next(m for m in by_id["pg2"]["models"] if m["model"] == UNKNOWN)
         self.assertAlmostEqual(g1["cost"], 0.2, places=4)
         self.assertAlmostEqual(g2["cost"], 0.6, places=4)
         self.assertTrue(by_id["pg1"]["est"] and by_id["pg2"]["est"],
                         "a share of a session total is an estimate")
-        self.assertEqual(bd.CLI_FILLED[GATEWAY]["rows"], 2)
-        e = bd.UNPRICED[GATEWAY]
+        self.assertEqual(bd.CLI_FILLED[UNKNOWN]["rows"], 2)
+        e = bd.UNPRICED[UNKNOWN]
         self.assertEqual((e["uncosted_rows"], e["filled_rows"]), (0, 2))
         # The skill that drove g1 is charged its share too.
         self.assertIn(["skill", "house-style", round(0.2, 6)],
@@ -1726,22 +1727,22 @@ class CliCostFill(Fixture):
         # has no rate for: its figure is then its own fallback estimate.
         self._record()
         self.collect()
-        self.assertTrue(bd.CLI_FILLED[GATEWAY]["fallback"])
+        self.assertTrue(bd.CLI_FILLED[UNKNOWN]["fallback"])
         self.assertIn("fallback rate", bd.cli_filled_notice(bd.CLI_FILLED))
 
     def test_a_record_that_does_not_cover_the_requests_is_not_spent(self):
         # 5,000 tokens against the 4,000 found: a different set of requests.
-        self._record(gateway_tokens=5000)
+        self._record(model_tokens=5000)
         by_id, _, _ = self.collect()
-        g2 = next(m for m in by_id["pg2"]["models"] if m["model"] == GATEWAY)
+        g2 = next(m for m in by_id["pg2"]["models"] if m["model"] == UNKNOWN)
         self.assertEqual(g2["cost"], 0.0)
-        self.assertNotIn(GATEWAY, bd.CLI_FILLED)
-        self.assertEqual(bd.UNPRICED[GATEWAY]["uncosted_rows"], 2)
+        self.assertNotIn(UNKNOWN, bd.CLI_FILLED)
+        self.assertEqual(bd.UNPRICED[UNKNOWN]["uncosted_rows"], 2)
 
     def test_blocks_follow_the_fill(self):
         self._record()
         self.collect()
-        rates = {("sess-g", GATEWAY): 0.8 / 4000}
+        rates = {("sess-g", UNKNOWN): 0.8 / 4000}
         now = T0 + timedelta(hours=2)
         plain, _ = bd.compute_blocks(self.con, now=now, days=365)
         filled, _ = bd.compute_blocks(self.con, now=now, days=365,
@@ -1756,12 +1757,158 @@ class CliCostFill(Fixture):
         p = Payload._payload(self)
         notes = " ".join(p["notices"])
         self.assertIn("Claude Code's own per-session figure", notes)
-        self.assertIn(GATEWAY, notes)
-        entry = next(u for u in p["unpriced"] if u["model"] == GATEWAY)
+        self.assertIn(UNKNOWN, notes)
+        entry = next(u for u in p["unpriced"] if u["model"] == UNKNOWN)
         self.assertEqual((entry["uncosted"], entry["filled"]), (0, 2))
         cols = p["sessions"]["cols"]
         i = [p["strings"][x] for x in cols["id"]].index("sess-g")
         self.assertAlmostEqual(cols["cli_cost"][i], 0.801, places=4)
+
+
+class GatewayCosts(Fixture):
+    """Third-party models: Claude Code's figure for them is never spent."""
+
+    CARD = {"input": 1.0, "output": 2.0, "cache_read": 0.1,
+            "tiers": [{"min_prompt": 200000, "input": 2.0, "output": 3.0,
+                       "cache_read": 0.2}]}
+
+    def setUp(self):
+        super().setUp()
+        saved = dict(pricing.GATEWAY_HISTORY)
+        self.addCleanup(lambda: (pricing.GATEWAY_HISTORY.clear(),
+                                 pricing.GATEWAY_HISTORY.update(saved)))
+        pricing.GATEWAY_HISTORY.clear()
+        pricing.GATEWAY_HISTORY[GATEWAY] = [["2026-05-01", self.CARD]]
+        db.upsert_session(self.con, "sess-g", project="pg", cwd="/work/pg",
+                          first_ts=ts(40), last_ts=ts(45))
+        db.upsert_prompt(self.con, "pg1", "sess-g", "pg", ts(40), "pg1",
+                         "otel", 0, None, "human")
+        # One request either side of the size tier, both at a fallback $9.
+        for rid, inp in (("gen-1", 100000), ("gen-2", 300000)):
+            db.upsert_request(self.con, request(
+                rid, "pg1", "sess-g", ts(41), GATEWAY, input_tokens=inp,
+                output_tokens=1000, cost_usd=9.0, agent_name="ag-g",
+                provider=pricing.OPENROUTER), "otel")
+        self.con.commit()
+
+    WANT = (100000 * 1 + 1000 * 2) / 1e6 + (300000 * 2 + 1000 * 3) / 1e6
+
+    def test_every_path_agrees_on_the_estimate(self):
+        by_id, extras = self.collect()[0], bd.EXTRAS
+        row = by_id["pg1"]
+        self.assertAlmostEqual(row["cost"], self.WANT, places=4)
+        self.assertTrue(row["est"])
+        self.assertAlmostEqual(sum(row["comp"]), self.WANT, places=3)
+        span = extras["agent_spans"]["sess-g"][0]
+        self.assertAlmostEqual(span["cost"], self.WANT, places=4)
+        self.assertEqual(span["est"], 1)
+        costs = conversations._costs(self.con, ["pg1"])
+        self.assertAlmostEqual(sum(c for c, _, _ in costs.values()),
+                               self.WANT, places=6)
+        self.assertTrue(all(est for _, est, _ in costs.values()))
+        gw = extras["gateway"]
+        self.assertAlmostEqual(gw["cost"], self.WANT, places=4)
+        self.assertEqual((gw["calls"], gw["charged"], gw["cli"]), (2, 0, 18.0))
+
+    def test_what_claude_code_reported_is_kept(self):
+        self.assertEqual(self.con.execute(
+            "SELECT SUM(cost_usd) FROM api_requests WHERE model = ?",
+            (GATEWAY,)).fetchone()[0], 18.0)
+
+    def test_an_actual_charge_replaces_the_estimate(self):
+        for rid, usd in (("gen-1", 0.05), ("gen-2", 0.25)):
+            self.con.execute("INSERT INTO request_charges (request_id, "
+                             "cost_usd) VALUES (?, ?)", (rid, usd))
+        by_id, extras = self.collect()[0], bd.EXTRAS
+        self.assertAlmostEqual(by_id["pg1"]["cost"], 0.30, places=6)
+        self.assertFalse(by_id["pg1"]["est"], "a charge is a measurement")
+        self.assertEqual(extras["gateway"]["charged"], 2)
+        self.assertIsNone(bd.gateway_notice(extras["gateway"]))
+
+    def test_without_a_price_it_is_zero_and_named(self):
+        pricing.GATEWAY_HISTORY.clear()
+        # Not filled from the session record either: it is the same fallback.
+        usage = {GATEWAY: {"inputTokens": 400000, "outputTokens": 2000,
+                           "costUSD": 18.0}}
+        db.upsert_cli_cost(self.con, [("sess-g", 18.0, json.dumps(usage), 1, 2,
+                                       3, 0, 0, 1, None, "jsonl")])
+        by_id, extras = self.collect()[0], bd.EXTRAS
+        self.assertEqual(by_id["pg1"]["cost"], 0.0)
+        self.assertEqual(bd.UNPRICED[GATEWAY]["uncosted_rows"], 2)
+        self.assertEqual(extras["gateway"]["unpriced"], 2)
+
+    def test_the_run_total_does_not_bring_the_fallback_back(self):
+        db.set_run_cost(self.con, "sess-g", 18.0, 1, "cowork")
+        by_id, _, _ = self.collect()
+        self.assertAlmostEqual(by_id["pg1"]["cost"], self.WANT, places=4)
+
+    def test_gateway_requests_stay_out_of_the_blocks(self):
+        now = T0 + timedelta(hours=2)
+        with_gw, _ = bd.compute_blocks(self.con, now=now, days=365)
+        self.con.execute("DELETE FROM api_requests WHERE model = ?", (GATEWAY,))
+        without, _ = bd.compute_blocks(self.con, now=now, days=365)
+        self.assertEqual(with_gw, without)
+
+    def test_the_rate_check_and_overhead_leave_them_out(self):
+        cli = {"sess-g": {"usage": {GATEWAY: {"inputTokens": 400000,
+                                              "costUSD": 18.0}}}}
+        self.assertEqual(bd.pricing_check(self.con, cli,
+                                          now=T0 + timedelta(days=1)), [])
+        self.assertNotIn(GATEWAY, [m[0] for m in
+                                   bd.tool_overhead(self.con)["by_model"]])
+
+    def test_a_claude_model_through_the_gateway_is_not_a_charge(self):
+        # Claude Code can price it, so its figure stands - but that is not
+        # OpenRouter saying what it charged.
+        db.upsert_request(self.con, request(
+            "gen-3", "pg1", "sess-g", ts(42), SONNET, input_tokens=1000,
+            cost_usd=0.5, provider=pricing.OPENROUTER), "otel")
+        gw = bd.gateway_spend(self.con)
+        row = next(r for r in gw["rows"] if r["model"] == SONNET)
+        self.assertEqual((row["cost"], row["charged"]), (0.5, 0))
+
+    def test_a_transcript_only_claude_request_is_estimated_everywhere(self):
+        db.insert_requests_jsonl(self.con, [request(
+            "gen-4", "pg1", "sess-g", ts(42), SONNET, input_tokens=1000000,
+            provider=None)])
+        row = next(r for r in bd.gateway_spend(self.con)["rows"]
+                   if r["model"] == SONNET)
+        self.assertEqual((row["cost"], row["unpriced"], row["provider"]),
+                         (2.0, 0, "openrouter"))
+        self.assertAlmostEqual(self.collect()[0]["pg1"]["cost"],
+                               self.WANT + 2.0, places=4)
+
+    def test_a_row_from_an_older_receiver_is_still_routed(self):
+        self.con.execute("UPDATE api_requests SET provider = NULL "
+                         "WHERE model = ?", (GATEWAY,))
+        self.assertAlmostEqual(self.collect()[0]["pg1"]["cost"], self.WANT,
+                               places=4)
+
+    def test_a_contracted_cost_stands(self):
+        self.con.execute("UPDATE api_requests SET cost_basis = 'contracted' "
+                         "WHERE model = ?", (GATEWAY,))
+        row = self.collect()[0]["pg1"]
+        self.assertEqual((row["cost"], row["est"]), (18.0, False))
+
+    def test_a_charge_survives_the_run_total_and_claims_no_saving(self):
+        self.con.execute("INSERT INTO request_charges (request_id, cost_usd) "
+                         "VALUES ('gen-1', 0.0), ('gen-2', 0.1)")
+        db.set_run_cost(self.con, "sess-g", 18.0, 1, "cowork")
+        row = self.collect()[0]["pg1"]
+        self.assertAlmostEqual(row["cost"], 0.1)
+        self.assertAlmostEqual(sum(row["comp"]), 0.1, places=3)
+        self.assertAlmostEqual(row["alt"], 0.1, places=3)
+
+    def test_no_anthropic_search_fee_on_an_unpriced_model(self):
+        pricing.GATEWAY_HISTORY.clear()
+        self.con.execute("UPDATE api_requests SET web_search_requests = 2 "
+                         "WHERE model = ?", (GATEWAY,))
+        self.assertEqual(self.collect()[0]["pg1"]["cost"], 0.0)
+
+    def test_the_payload_explains_the_difference(self):
+        p = Payload._payload(self)
+        self.assertEqual(p["gateway"]["rows"][0]["model"], GATEWAY)
+        self.assertIn("third-party models are estimated", " ".join(p["notices"]))
 
 
 class WebSearchGap(Fixture):

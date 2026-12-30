@@ -401,7 +401,7 @@ def request_row(attrs, rid, prompt_id, session_id, ts):
     cost_basis, error) are ignored by db.upsert_request until they exist.
     """
     raw_model = attrs.get("model", "?")
-    canon, provider = pricing.canonical_model(raw_model)
+    canon, provider = pricing.request_identity(raw_model, rid)
     inp = as_int(attrs.get("input_tokens"))
     cread = as_int(attrs.get("cache_read_tokens"))
     ccreate = as_int(attrs.get("cache_creation_tokens"))
@@ -438,7 +438,10 @@ def request_row(attrs, rid, prompt_id, session_id, ts):
         "effort": attrs.get("effort"),
         "speed": request_speed(attrs),
         "context_tokens": inp + cread + ccreate,
-        "cost_basis": cost_basis(),
+        # Claude Code's figure for another vendor's model is a fallback, at
+        # neither list nor contracted rates.
+        "cost_basis": (None if pricing.is_gateway_model(raw_model)
+                       else cost_basis()),
         "error": None,
         **attribution(attrs),
     }
@@ -447,7 +450,7 @@ def request_row(attrs, rid, prompt_id, session_id, ts):
 def error_row(attrs, rid, prompt_id, session_id, ts):
     """An api_requests row for a claude_code.api_error event: no tokens, no cost."""
     raw_model = attrs.get("model", "?")
-    canon, provider = pricing.canonical_model(raw_model)
+    canon, provider = pricing.request_identity(raw_model, rid)
     status = attrs.get("status_code")
     message = attrs.get("error") or ""
     text = ("%s: %s" % (status, message)).strip(": ") if status else message
@@ -975,7 +978,7 @@ class Handler(BaseHTTPRequestHandler):
 # something to show for each. A table the schema does not have yet contributes
 # nothing instead of raising.
 FINGERPRINT_TABLES = ("api_requests", "prompts", "tool_calls", "edits",
-                      "agents", "session_events")
+                      "agents", "session_events", "request_charges")
 
 
 def data_fingerprint(con):
@@ -987,9 +990,12 @@ def data_fingerprint(con):
     next insert to be published, which on a live machine is seconds away.
     """
     present = tables(con)
+    # A charge can land in a row that is already there, so those are counted.
     return tuple(
         tuple(con.execute(
-            "SELECT COUNT(*), COALESCE(MAX(rowid),0) FROM %s" % t).fetchone())
+            "SELECT COUNT(*), %s FROM %s"
+            % ("COUNT(cost_usd)" if t == "request_charges"
+               else "COALESCE(MAX(rowid),0)", t)).fetchone())
         if t in present else None
         for t in FINGERPRINT_TABLES)
 
@@ -1135,7 +1141,8 @@ def maintenance_loop(db_path=None, exit_on_change=None):
         try:
             if not stale:
                 with _db_lock:
-                    fingerprint = data_fingerprint(_con)
+                    fingerprint = (data_fingerprint(_con),
+                                   pricing.refresh_gateway_prices())
                 if fingerprint != last_fingerprint:
                     if build_con is None:
                         build_con = db.connect(db_path)

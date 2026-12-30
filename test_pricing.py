@@ -650,6 +650,149 @@ class GatewaySpelling(TableState):
         self.assertIsNone(pricing.lookup("deepseek/deepseek-v4.1-flash"))
 
 
+class ClaudeFivePointSix(TableState):
+    def test_published_cards(self):
+        for model, card, fast in (
+                ("claude-opus-5-6", (4.0, 20.0), (8.0, 40.0)),
+                ("claude-sonnet-5-6", (2.0, 10.0), (2.0, 10.0))):
+            self.assertEqual(pricing.lookup(model), card)
+            self.assertEqual(pricing.lookup(model, speed="fast"), fast)
+            self.assertEqual(pricing.resolve(model).cache_read_mult, 0.05)
+            self.assertAlmostEqual(
+                pricing.lookup(model, inference_geo="us")[0], card[0] * 1.1)
+            self.assertEqual(pricing.tool_prompt_tokens(model), 285)
+
+    def test_mythos_has_a_fast_tier(self):
+        self.assertEqual(pricing.lookup("claude-mythos-5-2", speed="fast"),
+                         (16.0, 80.0))
+
+
+class GatewayCards(TableState):
+    M = "acme/model-1"
+
+    def setUp(self):
+        super().setUp()
+        history = dict(pricing.GATEWAY_HISTORY)
+        local = {k: dict(v) for k, v in pricing.GATEWAY_LOCAL.items()}
+
+        def restore():
+            pricing.GATEWAY_HISTORY.clear()
+            pricing.GATEWAY_HISTORY.update(history)
+            for k, v in local.items():
+                pricing.GATEWAY_LOCAL[k].clear()
+                pricing.GATEWAY_LOCAL[k].update(v)
+        self.addCleanup(restore)
+        pricing.GATEWAY_HISTORY.clear()
+        for table in pricing.GATEWAY_LOCAL.values():
+            table.clear()
+
+    def cost(self, inp=1000000, ts="2026-12-20T12:00:00Z", model=None,
+             provider="openrouter", **kw):
+        args = dict(output_tokens=0, cache_read=0, cache_write=0, cache_5m=0,
+                    cache_1h=0, searches=0)
+        args.update(kw)
+        return pricing.gateway_cost(model or self.M, provider, ts, inp, **args)
+
+    def test_identity(self):
+        ident = pricing.request_identity
+        self.assertEqual(ident(self.M, "gen-1"), (self.M, "openrouter"))
+        self.assertEqual(ident(self.M, "req_1"), (self.M, "gateway"))
+        self.assertEqual(ident("anthropic/claude-sonnet-5.5", "gen-1"),
+                         ("claude-sonnet-5-5", "openrouter"))
+        self.assertEqual(ident("claude-opus-5-6", "req_1"),
+                         ("claude-opus-5-6", "anthropic"))
+
+    def test_variants_are_their_own_products(self):
+        self.assertIsNone(pricing.lookup("claude-opus-5-7:free"))
+        self.assertIsNone(pricing.lookup("claude-opus-5-5:batch"))
+        self.assertIsNone(pricing.lookup("anthropic/claude-opus-5.5:batch"))
+        pricing.GATEWAY_HISTORY[self.M] = [["2026-12-01",
+                                            {"input": 1.0, "output": 2.0}]]
+        self.assertIsNone(self.cost(model=self.M + ":free"))
+        self.assertIsNone(self.cost(model=self.M + "-mini"))
+
+    def test_a_request_keeps_the_price_of_its_day(self):
+        pricing.GATEWAY_HISTORY[self.M] = [
+            ["2026-12-10", {"input": 1.0, "output": 2.0}],
+            ["2026-12-20", {"input": 3.0, "output": 6.0}]]
+        for day, want in (("2026-12-01", 1.0), ("2026-12-19", 1.0),
+                          ("2026-12-20", 3.0), ("2027-01-05", 3.0)):
+            self.assertEqual(self.cost(ts=day + "T00:00:00Z"), want, day)
+
+    def test_prompt_size_and_time_tiers(self):
+        pricing.GATEWAY_HISTORY[self.M] = [["2026-12-01", {
+            "input": 1.0, "output": 2.0,
+            "tiers": [{"min_prompt": 200000, "input": 2.0}]}]]
+        self.assertAlmostEqual(self.cost(199999), 0.199999)
+        self.assertAlmostEqual(self.cost(200000), 0.4)
+        self.assertAlmostEqual(self.cost(0, cache_read=200000), 0.4)
+        pricing.GATEWAY_HISTORY[self.M] = [["2026-12-01", {
+            "input": 1.0, "output": 2.0,
+            "tiers": [{"utc": [1500, 100], "input": 4.0}]}]]
+        for hhmm, want in (("14:59", 1.0), ("15:00", 4.0), ("00:59", 4.0),
+                           ("01:00", 1.0)):
+            self.assertEqual(self.cost(ts="2026-12-20T%s:00Z" % hhmm), want)
+
+    def test_a_tier_needs_every_condition_and_reads_utc(self):
+        pricing.GATEWAY_HISTORY[self.M] = [
+            ["2026-12-01", {"input": 1.0, "output": 2.0}],
+            ["2026-12-20", {"input": 3.0, "output": 6.0, "tiers": [
+                {"min_prompt": 200000, "utc": [1500, 1700], "input": 9.0}]}]]
+        at = "2026-12-20T16:00:00Z"
+        self.assertAlmostEqual(self.cost(1000, ts=at), 0.003)
+        self.assertAlmostEqual(self.cost(200000, ts=at), 1.8)
+        # 00:30+02:00 is still the 19th in UTC, before the price rose.
+        self.assertEqual(self.cost(ts="2026-12-20T00:30:00+02:00"), 1.0)
+
+    def test_the_group_key_follows_the_day_and_the_hour(self):
+        pricing.GATEWAY_HISTORY[self.M] = [
+            ["2026-12-01", {"input": 1.0, "output": 2.0, "tiers": [
+                {"min_prompt": 200000, "input": 2.0},
+                {"utc": [1500, 1700], "input": 5.0}]}],
+            ["2026-12-20", {"input": 1.0, "output": 2.0}]]
+
+        def key(ts, prompt):
+            return pricing.gateway_tier(self.M, "openrouter", ts, prompt)
+        self.assertNotEqual(key("2026-12-05T01:00:00Z", 1),
+                            key("2026-12-05T01:00:00Z", 300000))
+        self.assertNotEqual(key("2026-12-05T01:00:00Z", 1),
+                            key("2026-12-05T16:00:00Z", 1))
+        self.assertEqual(key("2026-12-21T01:00:00Z", 1),
+                         key("2026-12-21T16:00:00Z", 300000))
+
+    def test_cache_and_search_rates(self):
+        pricing.GATEWAY_HISTORY[self.M] = [["2026-12-01", {
+            "input": 1.0, "output": 2.0, "cache_read": 0.1,
+            "cache_write": 1.5, "web_search": 0.02}]]
+        self.assertAlmostEqual(
+            self.cost(0, cache_read=10**6, cache_write=10**6, searches=2),
+            0.1 + 1.5 + 0.04)
+        # With no cache rates listed, cached tokens are ordinary input.
+        pricing.GATEWAY_HISTORY[self.M] = [["2026-12-01",
+                                            {"input": 1.0, "output": 2.0}]]
+        self.assertAlmostEqual(
+            self.cost(0, cache_read=10**6, cache_write=10**6), 2.0)
+
+    def test_local_prices_win_and_are_the_only_ones_off_openrouter(self):
+        pricing.GATEWAY_HISTORY[self.M] = [["2026-12-01",
+                                            {"input": 1.0, "output": 2.0}]]
+        self.assertIsNone(self.cost(provider="gateway"))
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "p.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"prices": {
+                "openrouter": {self.M: [5.0, 6.0]},
+                "gateway": {self.M: {"input": 7.0, "output": 8.0},
+                            "acme/bad": {"input": -1, "output": 1}}}}, f)
+        pricing.load_overrides(path)
+        self.assertEqual(self.cost(), 5.0)
+        self.assertEqual(self.cost(provider="gateway"), 7.0)
+        self.assertIsNone(self.cost(provider="gateway", model="acme/bad"))
+        self.assertEqual(pricing.lookup(self.M, provider="openrouter"),
+                         (5.0, 6.0))
+
+
 class AnnouncedRetirement(TableState):
     """A future retirement date is a deprecation, not a retirement yet."""
 

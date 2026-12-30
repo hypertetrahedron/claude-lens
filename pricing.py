@@ -20,7 +20,7 @@ not as its neighbour claude-opus-5, which would be a confident wrong figure.
 What can move a rate off the base table, in the order resolve() applies it:
 
   promotion     INTRO_PRICES, a rate that expires on a date. First-party only.
-  fast mode     FAST_PRICES, Claude Fable 5.2 / Opus 5.5 / Opus 5 at 2x list
+  fast mode     FAST_PRICES, Claude Fable 5.2 / Mythos 5.2 / Opus 5.6 / 5.5 / 5 at 2x list
                 (and Opus 4.8, for requests made before 2026-11-30).
                 First-party only - fast mode does not exist on Bedrock, Vertex or Foundry.
   data residency  GEO_PREMIUM_MULT, a 1.1x surcharge for pinning inference to
@@ -56,6 +56,7 @@ rather than per token, where a per-token estimate means nothing at all.
 Override the rates - and map any id this file cannot recognise - in
 pricing.local.json; pricing.example.json documents the shape.
 """
+import datetime as _datetime
 import json as _json
 import os as _os
 import re as _re
@@ -73,11 +74,13 @@ PRICES = {
     "claude-mythos-5-2": (8.0, 40.0),
     "claude-mythos-5": (10.0, 50.0),
     "claude-mythos-5-1": (10.0, 50.0),
+    "claude-opus-5-6": (4.0, 20.0),
     "claude-opus-5-5": (4.0, 20.0),
     "claude-opus-5": (5.0, 25.0),
     "claude-opus-4-8": (5.0, 25.0),
     "claude-opus-4-7": (5.0, 25.0),
     "claude-opus-4-6": (5.0, 25.0),
+    "claude-sonnet-5-6": (2.0, 10.0),
     "claude-sonnet-5-5": (2.0, 10.0),
     "claude-sonnet-5": (2.0, 10.0),
     "claude-sonnet-4-6": (3.0, 15.0),
@@ -128,7 +131,7 @@ PARTNER_PRICES = {
 INTRO_PRICES = {}
 
 # Fast mode: the same model served at up to 2.5x the output tokens per second,
-# billed at 2x list. Claude Fable 5.2, Opus 5.5 and Opus 5 today, and
+# billed at 2x list. Claude Fable 5.2, Mythos 5.2, Opus 5.6, 5.5 and 5 today, and
 # first-party only - it is not offered on Bedrock, Vertex or Foundry, so a "fast" speed recorded
 # against one of those is a transcript oddity, not a rate change.
 #
@@ -142,6 +145,8 @@ INTRO_PRICES = {}
 # day it ran, and a fast Opus 4.8 request from November is still a fast one.
 FAST_PRICES = {
     "claude-fable-5-2": (16.0, 80.0),
+    "claude-mythos-5-2": (16.0, 80.0),
+    "claude-opus-5-6": (8.0, 40.0),
     "claude-opus-5-5": (8.0, 40.0),
     "claude-opus-5": (10.0, 50.0),
     "claude-opus-4-8": (10.0, 50.0),
@@ -180,6 +185,7 @@ GEO_PREMIUM_MULT = 1.1
 GEO_PREMIUM_MODELS = frozenset((
     "claude-fable-5-2", "claude-mythos-5-2",
     "claude-fable-5", "claude-fable-5-1", "claude-mythos-5", "claude-mythos-5-1",
+    "claude-opus-5-6", "claude-sonnet-5-6",
     "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
     "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
     "claude-sonnet-5", "claude-sonnet-4-6",
@@ -219,6 +225,11 @@ RETIRED = {
 # on the input of every turn; the dashboard multiplies it by the request count
 # to show what the harness itself costs. Prefix-matched like everything else.
 TOOL_PROMPT_TOKENS = {
+    "claude-opus-5-6": 285,
+    "claude-sonnet-5-6": 285,
+    "claude-opus-5-5": 286,
+    "claude-sonnet-5-5": 286,
+    "claude-haiku-5-5": 286,
     "claude-opus-5": 286,
     "claude-opus-4-8": 290,
     "claude-opus-4-7": 675,
@@ -254,7 +265,10 @@ CACHE_WRITE_1H_MULT = 2.0
 # own per-session totals (the transcript's `cost-state` record) are what
 # exposed it: solving them for the cache-read rate gives $0.10 on every
 # session tried. test_pricing.CliCostAgreement keeps the two in step.
+# Opus 5.6 and Sonnet 5.6 keep the 5.5 cards: $0.20 and $0.10.
 CACHE_READ_MULT_BY_MODEL = {
+    "claude-opus-5-6": 0.05,
+    "claude-sonnet-5-6": 0.05,
     "claude-opus-5-5": 0.05,
     "claude-sonnet-5-5": 0.05,
     "claude-fable-5-2": 0.025,
@@ -280,6 +294,45 @@ Rate = _namedtuple("Rate", "inp out cache_read_mult fast_inp fast_out long_mult 
 Rate.__new__.__defaults__ = (None, None, None, None, None)
 
 ANTHROPIC, BEDROCK, VERTEX = "anthropic", "bedrock", "vertex"
+
+# ---------------------------------------------------------------------------
+# Gateway models
+#
+# Claude Code pointed at an LLM gateway (ANTHROPIC_BASE_URL) can run models
+# from any vendor, named "vendor/model": "openai/gpt-6.3-astra". It has no
+# rate for those and reports cost at a fallback Opus card, so its cost_usd is
+# not a price - measured on real rows it was 100x too high on a DeepSeek model
+# and a third too low on a GPT one. db.billed_requests replaces it with
+# gateway_cost(), from these cards.
+#
+#   OPENROUTER  the request id is an OpenRouter generation id ("gen-...")
+#   GATEWAY     a vendor/model id through something else; only a card in
+#               pricing.local.json prices it, because OpenRouter's price
+#               would be a guess
+#
+# Cards are looked up by the exact full id. "x:free" and "x:batch" are
+# different products from "x", so nothing here matches by prefix.
+#
+# A card is a dict in USD per million tokens: input, output, and optionally
+# cache_read, cache_write, cache_write_1h, web_search (USD per search) and
+# tiers, a list of cards that replace some of those rates over a prompt size
+# ("min_prompt") or within a UTC window ("utc": [from, to], as HHMM). A cache
+# rate the card omits is the input rate: with no discount published, those
+# tokens are ordinary input.
+OPENROUTER, GATEWAY = "openrouter", "gateway"
+GATEWAY_PROVIDERS = (OPENROUTER, GATEWAY)
+OPENROUTER_ID_PREFIX = "gen-"
+
+# pricing.local.json's cards: provider -> model id -> card. They win over the
+# downloaded prices, whatever the date.
+GATEWAY_LOCAL = {OPENROUTER: {}, GATEWAY: {}}
+# openrouter.py's downloaded prices: model id -> [[from_date, card], ...],
+# oldest first. A new entry is added only when a price changes, so a request
+# keeps the price that was current when it ran. One older than the first
+# snapshot takes that snapshot's price: the nearest there is.
+GATEWAY_HISTORY = {}
+GATEWAY_PRICES_PATH = _os.path.join(
+    _os.path.dirname(_os.path.abspath(__file__)), "openrouter-prices.json")
 
 # Per-provider rate tables. Bedrock and Vertex begin as copies of the
 # Anthropic list price so a user on those routes gets a plausible figure
@@ -311,8 +364,11 @@ UNSPLIT_CACHE_MULT = {
 WEB_SEARCH_USD = 0.01
 
 
-def web_search_cost(searches):
-    """USD for `searches` server-side web searches."""
+def web_search_cost(searches, model=None):
+    """USD for `searches` server-side web searches, at Anthropic's fee. Zero
+    for another vendor's model, whose fee is on its card or not known."""
+    if model and is_vendor_model(model):
+        return 0.0
     return (searches or 0) * WEB_SEARCH_USD
 
 
@@ -337,9 +393,83 @@ def _rebuild_indexes():
         TOOL_PROMPT_TOKENS.items(), key=lambda kv: -len(kv[0]))
     # The memo below answers from these indexes and from MODEL_ALIASES, both
     # of which just moved. (Not yet defined during module import.)
-    memo = globals().get("_resolve_base")
-    if memo is not None:
-        memo.cache_clear()
+    for name in ("_resolve_base", "is_gateway_model"):
+        memo = globals().get(name)
+        if memo is not None:
+            memo.cache_clear()
+
+
+def _is_rate(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value >= 0)
+
+
+def _gateway_tier_row(tier):
+    """One tier with anything malformed dropped, or None without a condition."""
+    if not isinstance(tier, dict):
+        return None
+    out = {k: tier[k] for k in _GATEWAY_RATES + ("min_prompt",)
+           if _is_rate(tier.get(k))}
+    utc = tier.get("utc")
+    if isinstance(utc, list) and len(utc) == 2 and all(map(_is_rate, utc)):
+        out["utc"] = utc
+    return out if "utc" in out or "min_prompt" in out else None
+
+
+_GATEWAY_RATES = ("input", "output", "cache_read", "cache_write",
+                  "cache_write_1h", "web_search")
+
+
+def _gateway_card(entry):
+    """A gateway card from [input, output] or a dict of rates, else None."""
+    if isinstance(entry, (list, tuple)):
+        entry = dict(zip(("input", "output"), entry))
+    if not isinstance(entry, dict):
+        return None
+    card = {}
+    for key in _GATEWAY_RATES:
+        if entry.get(key) is None:
+            continue
+        if not _is_rate(entry[key]):
+            return None
+        card[key] = float(entry[key])
+    if "input" not in card or "output" not in card:
+        return None
+    raw_tiers = entry.get("tiers")
+    tiers = [t for t in map(_gateway_tier_row, raw_tiers
+                            if isinstance(raw_tiers, list) else ()) if t]
+    if tiers:
+        card["tiers"] = tiers
+    return card
+
+
+_GATEWAY_LOADED = [None]
+
+
+def refresh_gateway_prices(path=GATEWAY_PRICES_PATH):
+    """Reload the price file if it changed; returns its mtime. For the
+    receiver, which outlives a run of `openrouter.py prices`."""
+    try:
+        mtime = _os.path.getmtime(path)
+    except OSError:
+        mtime = None
+    if mtime != _GATEWAY_LOADED[0]:
+        load_gateway_prices(path)
+        _GATEWAY_LOADED[0] = mtime
+    return mtime
+
+
+def load_gateway_prices(path=GATEWAY_PRICES_PATH):
+    """Read openrouter.py's price file into GATEWAY_HISTORY. Absent = empty."""
+    GATEWAY_HISTORY.clear()
+    try:
+        with open(path, encoding="utf-8") as f:
+            models = _json.load(f)["models"]
+        for model, entries in models.items():
+            cards = [[str(day), _gateway_card(c)] for day, c in entries]
+            GATEWAY_HISTORY[model] = [e for e in cards if e[1]]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        GATEWAY_HISTORY.clear()
 
 
 def load_overrides(path=OVERRIDE_PATH):
@@ -354,6 +484,12 @@ def load_overrides(path=OVERRIDE_PATH):
         _rebuild_indexes()
         return {}
     for provider, table in (raw.get("prices") or {}).items():
+        if provider in GATEWAY_LOCAL:
+            for model, entry in (table or {}).items():
+                card = _gateway_card(entry)
+                if card:
+                    GATEWAY_LOCAL[provider][str(model)] = card
+            continue
         target = PROVIDER_PRICES.setdefault(provider, {})
         for model, pair in (table or {}).items():
             try:
@@ -502,6 +638,7 @@ def managed_pricing_active():
 
 _rebuild_indexes()
 load_overrides()
+load_gateway_prices()
 
 # Kept for callers that predate provider awareness.
 _BY_PREFIX = _BY_PREFIX_BY_PROVIDER[ANTHROPIC]
@@ -518,7 +655,7 @@ _DOTTED_VERSION = _re.compile(r"(\d)\.(\d)")
 # "-latest" and the like decorate the same one. canonical_model() has already
 # turned Vertex's "@date" into "-date" and removed Bedrock's "-v1:0", and
 # "[1m]" is split off before this is asked.
-_VERSION_CONTINUATION = _re.compile(r"-\d{1,2}(?:-|$)")
+_VERSION_CONTINUATION = _re.compile(r"-\d{1,2}(?!\d)")
 # A key ending in four or more digits is the front of a date, not a version.
 _PARTIAL_DATE_KEY = _re.compile(r"-\d{4,}$")
 
@@ -530,6 +667,8 @@ def _at_boundary(m, known):
     rest = m[len(known):]
     if not rest:
         return True
+    if rest[0] == ":":
+        return False        # a gateway variant (":free") has its own price
     if rest[0].isdigit():
         # Only the keys that stop mid-date (claude-opus-4-2025, for
         # claude-opus-4-20250514) can be followed by a digit; anywhere else
@@ -546,6 +685,10 @@ def canonical_model(raw):
     inference profile or provisioned-model ARN. Those return None so they are
     reported as unpriced instead of guessed at; MODEL_ALIASES is how an
     operator resolves them.
+
+    Another vendor's model behind a gateway ("openai/gpt-6.3-astra") comes
+    back as written, with provider GATEWAY; request_identity() narrows that
+    to OPENROUTER when the request id shows it.
 
     provider is None when nothing in the id identifies one, which keeps
     "<synthetic>" and anything unrecognised out of the provider tally.
@@ -573,7 +716,7 @@ def canonical_model(raw):
         if provider == ANTHROPIC:
             provider = VERTEX
         body = body.replace("@", "-")
-    if body.startswith(_GATEWAY_PREFIX):
+    if body.startswith(_GATEWAY_PREFIX) and ":" not in body:
         # An LLM gateway's spelling of an Anthropic model, as routed through
         # ANTHROPIC_BASE_URL: "anthropic/claude-sonnet-5.5". The gateway
         # passes Anthropic's list price through, so it is priced as the
@@ -594,9 +737,131 @@ def canonical_model(raw):
         if text in _MANAGED_EXACT:
             # A gateway model the organisation prices in managed settings.
             return text, ANTHROPIC
+        if "/" in text and provider == ANTHROPIC:
+            return text, GATEWAY
         # an opaque ARN, "<synthetic>", or something we have never seen
         return None, (provider if provider != ANTHROPIC else None)
     return body, provider
+
+
+def request_identity(raw_model, request_id):
+    """(canonical_id, provider) for one request.
+
+    canonical_model() plus what only the request id says: OpenRouter's
+    generation ids mark every request it served, Claude models included.
+    """
+    canon, provider = canonical_model(raw_model)
+    if str(request_id or "").startswith(OPENROUTER_ID_PREFIX):
+        provider = OPENROUTER
+    return canon, provider
+
+
+@_lru_cache(maxsize=1024)
+def is_gateway_model(model):
+    """True for another vendor's model, whose CLI-reported cost is a
+    fallback. False for one an organisation prices in managed settings: the
+    CLI bills that at the contracted rate."""
+    return canonical_model(model)[1] == GATEWAY
+
+
+def is_vendor_model(model):
+    """is_gateway_model(), whatever managed settings say today. A stored
+    row's cost_basis says whether its cost was contracted when it ran, and a
+    setting changed since must not reinterpret it (db.billed_requests)."""
+    return is_gateway_model(model) or (model in _MANAGED_EXACT
+                                       and "/" in str(model))
+
+
+def _tier_applies(tier, prompt, hhmm):
+    """Does this tier apply to a request? Every condition it names must."""
+    window = tier.get("utc")
+    if window:
+        lo, hi = window
+        if hhmm is None or not (lo <= hhmm < hi if lo <= hi
+                                else hhmm >= lo or hhmm < hi):
+            return False
+    return prompt >= (tier.get("min_prompt") or 0)
+
+
+def _utc(ts):
+    """`ts` as UTC text, so its date and clock can be read by position."""
+    text = str(ts or "")
+    if text[19:].endswith(("Z", "+00:00")) or len(text) <= 19:
+        return text
+    try:
+        at = _datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    if at.tzinfo is None:
+        return text
+    return at.astimezone(_datetime.timezone.utc).isoformat()
+
+
+def gateway_card(model, provider=None, ts=None, prompt=0):
+    """The card one gateway request is billed on, tiers applied, or None."""
+    key = str(model or "").split("[")[0].strip()
+    # An OpenRouter-served Claude model never gets here; anything else with no
+    # known route is GATEWAY, which only local cards price.
+    provider = provider if provider in GATEWAY_LOCAL else GATEWAY
+    text = _utc(ts)
+    card = GATEWAY_LOCAL[provider].get(key)
+    if card is None and provider == OPENROUTER:
+        history = GATEWAY_HISTORY.get(key)
+        if history:
+            day = text[:10]
+            card = history[0][1]
+            for start, later in history:
+                if day and day >= start:
+                    card = later
+            if not day:
+                card = history[-1][1]
+    if card is None or not card.get("tiers"):
+        return card
+    hhmm = (int(text[11:13] + text[14:16])
+            if text[11:13].isdigit() and text[14:16].isdigit() else None)
+    out = dict(card)
+    # Ascending by size, so the largest threshold passed is applied last.
+    for tier in sorted(card["tiers"], key=lambda t: t.get("min_prompt") or 0):
+        if _tier_applies(tier, prompt, hhmm):
+            out.update((k, v) for k, v in tier.items()
+                       if k not in ("utc", "min_prompt"))
+    return out
+
+
+def gateway_tier(model, provider, ts, prompt):
+    """The rates one gateway request is billed at, as text: the group key that
+    keeps differently priced requests apart (db.billed_requests.long_prompt)."""
+    card = gateway_card(model, provider, ts, prompt) or {}
+    return " ".join("%s=%r" % (k, card[k]) for k in _GATEWAY_RATES
+                    if k in card)
+
+
+def _gateway_rate(card):
+    inp = card["input"]
+    write = card.get("cache_write", inp)
+    return Rate(inp, card["output"],
+                card.get("cache_read", inp) / inp if inp else 0.0,
+                None, None, None, write, card.get("cache_write_1h", write))
+
+
+def gateway_cost(model, provider, ts, input_tokens, output_tokens, cache_read,
+                 cache_write, cache_5m, cache_1h, searches):
+    """Estimated USD for one gateway request, or None with no card for it."""
+    prompt = input_tokens + cache_read + cache_write
+    if not (prompt or output_tokens):
+        return 0.0                              # refused before it ran
+    unsplit = max(cache_write - cache_5m - cache_1h, 0)
+    if not is_vendor_model(model):
+        # A Claude model the gateway served, seen only in a transcript.
+        usd = estimate_cost(model, input_tokens, output_tokens, cache_read,
+                            cache_5m, cache_1h, unsplit, ts, provider)
+        return None if usd is None else usd + web_search_cost(searches)
+    card = gateway_card(model, provider, ts, prompt)
+    if card is None:
+        return None
+    return (cost_at(_gateway_rate(card), input_tokens, output_tokens,
+                    cache_read, cache_5m, cache_1h, unsplit)
+            + (searches or 0) * card.get("web_search", 0.0))
 
 
 @_lru_cache(maxsize=1024)
@@ -632,7 +897,8 @@ def base_model(model, provider=None):
     return None if found is None else found[0]
 
 
-def resolve(model, ts=None, provider=None, speed=None, inference_geo=None):
+def resolve(model, ts=None, provider=None, speed=None, inference_geo=None,
+            prompt_tokens=0):
     """Rate per million tokens for one request's circumstances, or None.
 
     ts       ISO-8601 request timestamp; when given, promotional pricing in
@@ -644,12 +910,18 @@ def resolve(model, ts=None, provider=None, speed=None, inference_geo=None):
     inference_geo  "us" adds the GEO_PREMIUM_MULT residency surcharge on the
              models that support pinning (4.6 and later), first-party only.
 
+    prompt_tokens  one request's prompt size, which picks the card of a
+             gateway model with size tiers. Unused for any other model.
+
     Only the timestamp/speed/geography part is recomputed per call - the table
     lookup itself is memoized - so callers may hold on to a Rate for a whole
     batch of requests at one price.
     """
     if not model:
         return None
+    if is_gateway_model(model):
+        card = gateway_card(model, provider, ts, prompt_tokens or 0)
+        return None if card is None else _gateway_rate(card)
     found = _resolve_base(model, provider)
     if found is None:
         return None
@@ -783,12 +1055,14 @@ def estimate_cost(model, input_tokens=0, output_tokens=0, cache_read=0,
     whether it was a long prompt (LONG_PROMPT_MULT). To bill a sum of
     requests, use cost_at() and say which side of the line they fell on.
     """
-    rate = resolve(model, ts, provider, speed, inference_geo)
+    rate = resolve(model, ts, provider, speed, inference_geo,
+                   input_tokens + cache_read + cache_5m + cache_1h
+                   + cache_unsplit)
     if rate is None:
         return None
     # The provider the id resolved to, not the one the caller passed: a
     # Bedrock id handed in with no provider is still billed on Bedrock terms.
-    resolved = _resolve_base(model, provider)[1]
+    resolved = (_resolve_base(model, provider) or (None, provider))[1]
     prompt = input_tokens + cache_read + cache_5m + cache_1h + cache_unsplit
     return cost_at(rate, input_tokens, output_tokens, cache_read,
                    cache_5m, cache_1h, cache_unsplit, resolved,

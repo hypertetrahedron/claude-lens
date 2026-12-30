@@ -234,7 +234,8 @@ def warn_unpriced(stream=sys.stderr):
                      "own session figure")
         print(f"  {m:<28} {e['rows']:>6,} rows, "
               f"{e['tokens'] / 1e6:.1f}M tokens{note}", file=stream)
-    print("  Add them to PRICES; the next build reprices all history.",
+    print("  Add them to PRICES (vendor/model ids: run openrouter.py prices, or\n"
+          "  use pricing.local.json); the next build reprices all history.",
           file=stream)
     return real
 
@@ -282,6 +283,8 @@ def _since_clause(sql, since, args=()):
 
 def cache_write_cost(rate, c5, c1, unsplit, provider, long_prompt=False):
     """USD for one request's cache-creation tokens alone."""
+    if rate.write_5m is not None:       # absolute rates, as in cost_at()
+        return (c5 * rate.write_5m + (c1 + unsplit) * rate.write_1h) / 1e6
     mult = pricing.UNSPLIT_CACHE_MULT.get(provider or pricing.ANTHROPIC,
                                           pricing.CACHE_WRITE_1H_MULT)
     inp = pricing.prices(rate, long_prompt=long_prompt)[0]
@@ -448,7 +451,7 @@ def cache_scan(con, since=None, canon=None):
                 cause = "shape_change"
             else:
                 cause = "unknown"
-            rate = resolve(model, ts, provider, speed, geo)
+            rate = resolve(model, ts, provider, speed, geo, ctx_tokens)
             if rate is not None:
                 cost = cache_write_cost(rate, c5, c1, max(cw - c5 - c1, 0),
                                         provider,
@@ -509,7 +512,7 @@ def agent_spans(con, since=None):
 
     sql, args = _since_clause(
         """SELECT session_id, agent_name, model, provider, speed,
-                  inference_geo, cost_usd IS NULL, COUNT(*),
+                  inference_geo, cost_usd IS NULL, MAX(cost_est), COUNT(*),
                   SUM(COALESCE(input_tokens, 0)),
                   SUM(COALESCE(output_tokens, 0)),
                   SUM(COALESCE(cache_read_tokens, 0)),
@@ -520,18 +523,16 @@ def agent_spans(con, since=None):
                           - COALESCE(cache_5m_tokens, 0)
                           - COALESCE(cache_1h_tokens, 0), 0)),
                   SUM(cost_usd), MIN(ts), MAX(ts),
-                  SUM(COALESCE(web_search_requests, 0)), """
-        + pricing.LONG_PROMPT_SQL + """
-             FROM api_requests
+                  SUM(COALESCE(web_search_requests, 0)), long_prompt
+             FROM billed_requests
             WHERE agent_name IS NOT NULL AND session_id IS NOT NULL""", since)
     acc = {}
-    for (sid, aid, model, provider, speed, geo, nocost, calls, inp, out, cr,
-         cw, c5, c1, unsplit, cost, ts_min, ts_max, searches,
+    for (sid, aid, model, provider, speed, geo, nocost, est, calls, inp, out,
+         cr, cw, c5, c1, unsplit, cost, ts_min, ts_max, searches,
          long_prompt) in con.execute(
             sql + """ GROUP BY session_id, agent_name, model, provider, speed,
-                               inference_geo, cost_usd IS NULL,
-                               substr(ts, 1, 10), """ + pricing.LONG_PROMPT_SQL,
-            args):
+                               inference_geo, cost_usd IS NULL, cost_est,
+                               substr(ts, 1, 10), long_prompt""", args):
         rate = pricing.resolve(model, ts_min, provider, speed, geo)
         if nocost:
             # The per-search fee is billed whatever the model: Claude Code's
@@ -539,16 +540,16 @@ def agent_spans(con, since=None):
             cost = (0.0 if rate is None else pricing.cost_at(
                 rate, inp, out, cr, c5, c1, unsplit, provider,
                 long_prompt=bool(long_prompt))) + pricing.web_search_cost(
-                    searches)
+                    searches, model)
         a = acc.get((sid, aid))
         if a is None:
             a = acc[(sid, aid)] = {"agent": aid, "t0": ts_min, "t1": ts_max,
                                    "calls": 0, "out": 0, "cost": 0.0,
-                                   "model": model, "est": bool(nocost)}
+                                   "model": model, "est": bool(est)}
         a["calls"] += calls
         a["out"] += out or 0
         a["cost"] += cost or 0.0
-        a["est"] = a["est"] or bool(nocost)
+        a["est"] = a["est"] or bool(est)
         if ts_min and ts_min < a["t0"]:
             a["t0"] = ts_min
         if ts_max and ts_max > a["t1"]:
@@ -603,7 +604,9 @@ def compute_blocks(con, now=None, days=BLOCK_DAYS, factors=None,
     A block's cost is only exact when every request in it carried the CLI's
     own figure, so each block says whether any was estimated (`est`) and how
     many requests were counted at $0.00 because their model has no rate
-    (`unpriced`) - an unknown cost is not a zero one. `factors` is
+    (`unpriced`) - an unknown cost is not a zero one. Requests a gateway
+    served are left out: they never touch the subscription limit a block
+    describes, and one of them must not open a block either. `factors` is
     session_id -> the scale reprice_from_run_cost() applied to that session's
     rows; applying it here keeps a block from disagreeing with the prompts
     inside it, and a scaled request is an estimate of its share, so it is
@@ -637,7 +640,9 @@ def compute_blocks(con, now=None, days=BLOCK_DAYS, factors=None,
                       COALESCE(cache_5m_tokens, 0),
                       COALESCE(cache_1h_tokens, 0), cost_usd,
                       COALESCE(web_search_requests, 0)
-                 FROM api_requests WHERE ts >= ? ORDER BY ts""",
+                 FROM api_requests
+                WHERE ts >= ? AND NOT """ + db.GATEWAY_SQL + """
+                ORDER BY ts""",
             (cutoff_day,)):
         dt = parse_ts(ts)
         if not dt or dt < cutoff:
@@ -769,8 +774,10 @@ def tool_overhead(con, since=None):
     it usually is - so this is an upper bound and is labelled as one.
     """
     sql, args = _since_clause(
+        # The published sizes are Claude's; nobody has measured another
+        # vendor's model, so those requests are left out, not guessed at.
         "SELECT model, COUNT(*), MIN(ts), provider FROM api_requests "
-        "WHERE model IS NOT NULL", since)
+        "WHERE model IS NOT NULL AND NOT is_vendor_model(model)", since)
     by_model, tokens, usd = [], 0, 0.0
     for model, n, ts, provider in con.execute(
             sql + " GROUP BY model, provider", args):
@@ -789,7 +796,7 @@ def cost_basis(con, since=None):
     """"list", "contracted", "mixed" or None over the rows that declare one."""
     sql, args = _since_clause(
         "SELECT cost_basis, COUNT(*) FROM api_requests "
-        "WHERE cost_basis IS NOT NULL", since)
+        "WHERE cost_basis IS NOT NULL AND NOT is_vendor_model(model)", since)
     seen = {b: n for b, n in con.execute(sql + " GROUP BY cost_basis", args)}
     if not seen:
         return None
@@ -879,6 +886,11 @@ def reprice_from_run_cost(con, emitted, factors=None):
         # unspent and the notice bar names the model instead.
         if any(g["unpriced"] for g in group):
             continue
+        # The total holds Claude Code's fallback figure for another vendor's
+        # model, so scaling to it would put that figure back.
+        # A charge the gateway reported outranks a session total as well.
+        if any(g.get("gateway") for g in group):
+            continue
         factor = auth_cost / est_total
         for g in group:
             g["cost"] *= factor
@@ -942,8 +954,8 @@ def _usage_entry(usage, model):
 def fill_from_cli_cost(cli, emitted):
     """Cost the unpriced models' $0.00 rows from Claude Code's own figure.
 
-    A model this project has no rate for (a gateway model such as
-    `deepseek/...`) is counted as $0.00 on every row costed here, which is an
+    A model this project has no rate for (a Claude model newer than the
+    table) is counted as $0.00 on every row costed here, which is an
     absence, not a measurement. The CLI's cost-state record carries the
     session's spend per model, priced by the CLI itself, so for those models
     it can stand in - but only where it provably covers the same requests:
@@ -951,6 +963,10 @@ def fill_from_cli_cost(cli, emitted):
     session's rows to within CLI_FILL_TOLERANCE. A resumed session whose
     record covers one process, or a session only partly ingested, fails that
     and keeps its $0.00 (and the notice bar keeps naming the model).
+
+    Another vendor's model is never filled: the CLI's figure is then an Opus
+    rate on a model that may cost a hundredth of it, and $0.00 with the model
+    named is honest.
 
     What the CLI measured is the session, not the prompt, so the figure (less
     whatever OTel rows already reported for that model) is shared out over
@@ -968,6 +984,8 @@ def fill_from_cli_cost(cli, emitted):
         for g in group:
             models.update(m for m, t in g["unpriced_tok"].items() if t > 0)
         for model in models:
+            if pricing.is_gateway_model(model):
+                continue
             u = _usage_entry(rec["usage"], model)
             if not u:
                 continue
@@ -992,8 +1010,8 @@ def fill_from_cli_cost(cli, emitted):
                                               "fallback": False})
             f["sessions"] += 1
             # hasUnknownModelCost: the CLI had no rate of its own for some
-            # model and billed it at a fallback - for a gateway model, this
-            # one. Its figure is then its estimate, and the notice says so.
+            # model and billed it at a fallback. Its figure is then its own
+            # estimate, and the notice says so.
             f["fallback"] = f["fallback"] or rec["partial"]
             f["usd"] += left
             for g in group:
@@ -1051,6 +1069,9 @@ def pricing_check(con, cli, now=None, days=RECONCILE_DAYS):
             continue
         for model, u in rec["usage"].items():
             if not isinstance(u, dict) or u.get("costUSD") is None:
+                continue
+            # The CLI has no rate of its own to agree or disagree with.
+            if pricing.is_gateway_model(model):
                 continue
             rate = pricing.resolve(model, first)
             if rate is None:
@@ -1117,16 +1138,14 @@ def side_requests(con, since=None):
                           - COALESCE(cache_5m_tokens, 0)
                           - COALESCE(cache_1h_tokens, 0), 0)),
                   SUM(cost_usd), MIN(ts),
-                  SUM(COALESCE(web_search_requests, 0)), """
-        + pricing.LONG_PROMPT_SQL + """
-             FROM api_requests WHERE 1=1""", since)
+                  SUM(COALESCE(web_search_requests, 0)), long_prompt
+             FROM billed_requests WHERE 1=1""", since)
     by = {}
     for (qs, model, provider, speed, geo, nocost, n, inp, out, cr, c5, c1,
          unsplit, cost, ts, searches, long_prompt) in con.execute(
             sql + """ GROUP BY query_source, model, provider, speed,
                                inference_geo, cost_usd IS NULL,
-                               substr(ts, 1, 10), """
-            + pricing.LONG_PROMPT_SQL, args):
+                               substr(ts, 1, 10), long_prompt""", args):
         group = qs_group(qs)
         if group in ("main", "subagent"):
             continue
@@ -1135,7 +1154,7 @@ def side_requests(con, since=None):
             cost = (0.0 if rate is None else pricing.cost_at(
                 rate, inp, out, cr, c5, c1, unsplit, provider,
                 long_prompt=bool(long_prompt))) + pricing.web_search_cost(
-                    searches)
+                    searches, model)
         e = by.setdefault(qs, [qs, group, 0, 0.0])
         e[2] += n
         e[3] += cost or 0.0
@@ -1145,6 +1164,42 @@ def side_requests(con, since=None):
             "plugin": round(sum(x[3] for x in rows if x[1] == "plugin"), 4),
             "side": round(sum(x[3] for x in rows if x[1] == "side"), 4),
             "calls": sum(x[2] for x in rows)}
+
+
+def gateway_spend(con, since=None):
+    """What went through a gateway, per model and upstream host, or None.
+
+    This is money billed per token, where most of a subscriber's other
+    figures are list-price equivalents, so it is worth seeing on its own.
+    Already inside every cost on the page. `charged` counts requests carrying
+    the gateway's own charge; `cli` is what Claude Code recorded for them.
+    """
+    sql, args = _since_clause(
+        """SELECT model, provider, upstream, COUNT(*),
+                  SUM(COALESCE(input_tokens, 0)
+                      + COALESCE(cache_read_tokens, 0)
+                      + COALESCE(cache_create_tokens, 0)),
+                  SUM(COALESCE(output_tokens, 0)), SUM(cost_usd),
+                  SUM(cost_usd IS NULL), SUM(charged),
+                  SUM(CASE WHEN charged THEN cost_usd END), SUM(cli_usd)
+             FROM billed_requests
+            WHERE (error IS NULL OR input_tokens + output_tokens > 0)
+              AND """ + db.GATEWAY_SQL, since)
+    rows = [{"model": m, "provider": p, "upstream": up, "calls": n,
+             "inp": inp, "out": out, "cost": round(usd or 0.0, 6),
+             "unpriced": nocost, "charged": charged,
+             "charged_usd": round(charged_usd or 0.0, 6),
+             "cli": round(cli or 0.0, 6)}
+            for m, p, up, n, inp, out, usd, nocost, charged, charged_usd, cli
+            in con.execute(sql + " GROUP BY model, provider, upstream", args)]
+    if not rows:
+        return None
+    rows.sort(key=lambda g: (-g["cost"], g["model"] or "", g["upstream"] or ""))
+    total = {k: sum(g[k] for g in rows)
+             for k in ("calls", "unpriced", "charged")}
+    total.update((k, round(sum(g[k] for g in rows), 4))
+                 for k in ("cost", "charged_usd", "cli"))
+    return dict(total, rows=rows)
 
 
 def turn_events(con, canon, since=None):
@@ -1386,6 +1441,8 @@ def collect(con, since=None):
             # the notice bar names the models from UNPRICED instead - but the
             # run_cost repricing below has to see it.
             "unpriced": False,
+            # Internal: true once a request of this prompt used a gateway.
+            "gateway": False,
             # Cost by what drove the request - a skill, a plugin, an MCP
             # server - keyed (dimension, name). Summed by the same pricing
             # path as `cost`, so it scales with it when the row is repriced.
@@ -1445,7 +1502,8 @@ def collect(con, since=None):
     providers = defaultdict(int)
     req_sql, req_args = _since_clause(
         """SELECT prompt_id, session_id, model, provider, agent_name,
-                  cost_usd IS NULL, effort, speed, inference_geo, COUNT(*),
+                  cost_usd IS NULL, MAX(cost_est), effort, speed,
+                  inference_geo, COUNT(*),
                   SUM(COALESCE(input_tokens, 0)),
                   SUM(COALESCE(output_tokens, 0)),
                   SUM(COALESCE(cache_read_tokens, 0)),
@@ -1462,9 +1520,9 @@ def collect(con, since=None):
                   SUM(CASE WHEN stop_reason = 'max_tokens' THEN 1 ELSE 0 END),
                   MAX(CASE WHEN """ + MAIN_QS_SQL + """
                            THEN COALESCE(context_tokens, 0) ELSE 0 END),
-                  """ + pricing.LONG_PROMPT_SQL + """,
-                  skill, plugin, mcp_server
-           FROM api_requests WHERE prompt_id IS NOT NULL""", since)
+                  long_prompt, skill, plugin, mcp_server,
+                  MAX(COALESCE(context_tokens, 0))
+           FROM billed_requests WHERE prompt_id IS NOT NULL""", since)
     # Web searches: the real count where the request recorded one (v11's
     # web_search_requests), else server_tool_requests, which is what was
     # shown before and over-counts by every web fetch. Only the real count
@@ -1488,21 +1546,25 @@ def collect(con, since=None):
     # carry. They are near-constant within a session, so the group count
     # barely moves. Whether each request was a long prompt joins it too: a
     # model with a long-prompt card bills by each request's own size, which a
-    # sum over the group cannot say (pricing.LONG_PROMPT_SQL).
-    for (pid, sid, model, provider, agent, nocost, effort, speed, geo, calls,
-         inp, out, cr, cw, c5, c1, unsplit, cost, ts_min, ts_max, thinking,
+    # sum over the group cannot say (db.billed_requests). cost_est does so
+    # that a gateway's own charge is not marked estimated by its neighbours.
+    for (pid, sid, model, provider, agent, nocost, est, effort, speed, geo,
+         calls, inp, out, cr, cw, c5, c1, unsplit, cost, ts_min, ts_max, thinking,
          searches_shown, searches, max_stops, peak_ctx, long_prompt, skill,
-         plugin, mcp) in con.execute(
+         plugin, mcp, prompt_size) in con.execute(
             req_sql + """
                GROUP BY prompt_id, session_id, model, provider, agent_name,
-                        cost_usd IS NULL, effort, speed, inference_geo,
-                        substr(ts, 1, 10), """ + pricing.LONG_PROMPT_SQL
-            + ", skill, plugin, mcp_server",
+                        cost_usd IS NULL, cost_est, effort, speed,
+                        inference_geo, substr(ts, 1, 10), long_prompt, skill,
+                        plugin, mcp_server""",
             req_args):
         long_prompt = bool(long_prompt)
         if provider:
             providers[provider] += calls
         r = bucket(pid)
+        via_gateway = (provider in pricing.GATEWAY_PROVIDERS
+                       or pricing.is_gateway_model(model))
+        r["gateway"] = r["gateway"] or via_gateway
         if r["project"] == "?" and sid in session_project:
             r["project"] = session_project[sid] or "?"
         m = r["models"][model]
@@ -1521,7 +1583,9 @@ def collect(con, since=None):
         r["max_tokens_stops"] += max_stops or 0
         if (peak_ctx or 0) > r["peak_ctx"]:
             r["peak_ctx"] = peak_ctx or 0
-        rate = resolve(model, ts_min, provider, speed, geo)
+        # prompt_size is the group's largest, and every request in the group
+        # is in the same tier, so it picks the right gateway card for all.
+        rate = resolve(model, ts_min, provider, speed, geo, prompt_size)
         drivers = [d for d in (("skill", skill), ("plugin", plugin),
                                ("mcp", mcp)) if d[1]]
         if rate is None:
@@ -1537,7 +1601,9 @@ def collect(con, since=None):
         if nocost:
             cost = (0.0 if rate is None else cost_at(
                 rate, inp, out, cr, c5, c1, unsplit, provider,
-                long_prompt=long_prompt)) + pricing.web_search_cost(searches)
+                long_prompt=long_prompt)) + pricing.web_search_cost(
+                    searches, model)
+        if est:
             r["est"] = True
         m["cost"] += cost
         r["cost"] += cost
@@ -1555,8 +1621,13 @@ def collect(con, since=None):
             c_out = out * po / 1e6
             c_in = inp * pi / 1e6
             est_total = sum((c_read, c_write, c_out, c_in))
-            if est_total > 0 and cost > 0:
+            alt = ((cr + cw + inp) * pi + out * po) / 1e6
+            if est_total > 0 and (cost > 0 or via_gateway):
                 f = cost / est_total
+                if via_gateway:
+                    # A discount or a free request is not a caching saving,
+                    # so the no-caching figure is put on the same basis.
+                    alt *= f
                 c_read *= f
                 c_write *= f
                 c_out *= f
@@ -1566,7 +1637,7 @@ def collect(con, since=None):
             rc[1] += c_write
             rc[2] += c_out
             rc[3] += c_in
-            r["alt"] += ((cr + cw + inp) * pi + out * po) / 1e6
+            r["alt"] += alt
         if agent:
             r["agents"].add(agent)
             r["agent_out"] += out
@@ -1787,6 +1858,7 @@ def collect(con, since=None):
         "errors": tool_errors(con, since),
         "overhead": tool_overhead(con, since),
         "cost_basis": cost_basis(con, since),
+        "gateway": gateway_spend(con, since),
     })
     return out_rows, current_window(blocks)
 
@@ -1922,7 +1994,9 @@ def session_rows(out_rows, redact=False):
             # the session used WebSearch, whose own model requests only the
             # CLI and telemetry ever see: the page says that is the likely
             # reason, in words, rather than putting a number on it.
+            # A session with a fallback-priced model has a better one.
             "ws_gap": 1 if (sid in cli and cli[sid]["cost"] is not None
+                            and not cli[sid]["partial"]
                             and searched.get(sid)
                             and cli[sid]["cost"] > s["cost"]
                             * (1 + CLI_GAP_TOLERANCE)) else 0,
@@ -2401,6 +2475,22 @@ def cli_filled_notice(filled):
     return text
 
 
+def gateway_notice(gw):
+    """Why a third-party model's cost is not the one Claude Code shows."""
+    if not gw:
+        return None
+    est = [g for g in gw["rows"] if g["calls"] > g["charged"] + g["unpriced"]
+           and pricing.is_gateway_model(g["model"])]
+    if not est:
+        return None
+    n = sum(g["calls"] - g["charged"] - g["unpriced"] for g in est)
+    return (f"{n:,} request(s) on third-party models are estimated from "
+            "gateway list prices. Claude Code has no rate for these models "
+            "and reports an Opus rate instead, so its own totals differ. "
+            "To use OpenRouter's actual charges, run "
+            "\"python openrouter.py charges\".")
+
+
 def pricing_check_notice(check):
     if not check:
         return None
@@ -2516,6 +2606,7 @@ def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
                 "unless OTEL_LOG_USER_PROMPTS=1 is set.")
 
         for note in (cli_filled_notice(EXTRAS.get("cli_filled")),
+                     gateway_notice(EXTRAS.get("gateway")),
                      pricing_check_notice(EXTRAS.get("pricing_check")),
                      retention_notice(retention_status(con, settings_paths))):
             if note:
@@ -2585,6 +2676,7 @@ def build(con=None, max_rows=DEFAULT_MAX_ROWS, redact=False, cfg=None,
                                if pricing.managed_pricing_active() else None,
             "model_status": EXTRAS.get("model_status") or {},
             "side": EXTRAS.get("side"),
+            "gateway": EXTRAS.get("gateway"),
             "cli_filled": EXTRAS.get("cli_filled") or {},
             "pricing_check": EXTRAS.get("pricing_check") or [],
             "conversations": conv.get("count", 0),

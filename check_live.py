@@ -136,6 +136,8 @@ def _report(con, path, args):
               "v8. Run any entry point once to migrate it." % len(missing))
 
     print("")
+    print("The dollar figure is what Claude Code sent; for a third-party "
+          "model that is a fallback the dashboard does not use.")
     for r in con.execute(
             """SELECT substr(prompt_id,1,8), model, input_tokens, output_tokens,
                       cache_read_tokens, round(cost_usd,5), query_source,

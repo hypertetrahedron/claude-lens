@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 import build_dashboard
 import conversations
 import db
+import pricing
 import report_index
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -278,7 +279,12 @@ def build_digest(now=None, db_path=None):
         basis_note = ("Costs marked <b>~</b> are estimated from public list "
                       "prices, not billed amounts.")
     else:
-        basis_note = "Costs are the figures the CLI reported."
+        basis_note = "Costs are reported figures, not estimates."
+
+    if any(r["est"] and any(pricing.is_gateway_model(m["model"])
+                            for m in r["models"]) for r in rows):
+        basis_note += (" Third-party models are estimated from the gateway's "
+                       "list prices.")
 
     cache_rows = [
         ["Cache reads", fmt(cr), "billed at a fraction of the input rate"],

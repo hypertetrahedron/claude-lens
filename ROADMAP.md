@@ -1,10 +1,14 @@
 # Roadmap
 
 Status legend: Not Started · In Progress · Complete · Deferred
-Last updated: 2026-12-04
+Last updated: 2026-12-29
 
 | Feature | Status | Notes |
 |---|---|---|
+| Claude 5.6 prices | Complete | Opus 5.6 $4/$20 (fast $8/$40) and Sonnet 5.6 $2/$10, cache reads at 0.05x, US residency, tool-prompt sizes; Mythos 5.2 fast; `:free` / `:batch` ids no longer priced as a neighbour. |
+| Gateway (third-party) model costs | Complete | Claude Code prices a model it does not know at an Opus rate. That figure stays in `cost_usd` but is no longer spent; gateway requests are estimated from dated OpenRouter prices, on every cost path. On a copy of the live data 63 of 2,941 prompts changed cost, all of them gateway prompts. |
+| OpenRouter price list and actual charges | Complete | `openrouter.py prices` (dated snapshots, no key) and `openrouter.py charges` (per-request lookup, needs `OPENROUTER_API_KEY`). Prices are live. First real run 2026-12-29: OpenRouter answered for all 659 requests, the oldest 27 days old. Actual total $49.98 against $49.14 estimated; $0.70 of the $0.84 gap fits web-search fees ($0.007 a search) that telemetry never reported, and the rest is open-weight models on hosts that charge something other than the listed price. |
+| Gateway tracking, schema v12 | Complete | Route, upstream host and actual charge per request; gateway requests leave the 5-hour blocks; a tile shows gateway spend on its own. Migrated the live metrics.db on 2026-12-29 (59,476 requests before and after; v11 backup kept outside the repo). |
 | Pricing caught up with CLI 2.1.334 | Complete | Fable 5.2 / Mythos 5.2 at $8/$40 (they were unpriced), Fable 5.2 fast at $16/$80, Sonnet 5.5 cache reads at 0.05x ($0.10; were billed at $0.20, twice the real rate on most of a session's spend), web searches at $10/1K (never billed), gateway spellings like `anthropic/claude-sonnet-5.5` priced as the first-party model, Sonnet 4.5 retired 2026-11-30, Opus 4.5 retiring 2027-01-22 (a future date reads as active), managed `modelPricing` used as the rates the CLI bills at (managed-only, as the CLI reads it; `ignore_managed_pricing` opts out). `CliCostAgreement` reproduces real cost-state totals to the cent; the dashboard's rate check found Opus 5.5 exact over 83 sessions and Sonnet 5.5 within 0.04%. |
 | Schema v11 | Complete | Request detail and attribution, tool_calls.request_id, session lineage/ownership/titles, agents' completion figures, cli_cost and pr_links; worktree projects folded in place. Migrated the live metrics.db on 2026-12-04 (49,092 requests before, 49,108 after with the day's new ones; v10 backup kept outside the repo). |
 | Plugin-typed prompts are human prompts | Complete | `origin.kind: "plugin"` with `asUser: true` is a person typing through a plugin's window. 560 real prompts moved from injected `other` to human, and 233 harness turns re-folded into them. A narrow in-place update does it, because the prompts upsert cannot lower `injected`. |

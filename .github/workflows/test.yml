@@ -34,6 +34,8 @@ jobs:
       # Standard library only: there is nothing to pip install.
       - name: test_pricing
         run: python test_pricing.py
+      - name: test_openrouter
+        run: python test_openrouter.py
       - name: test_receiver
         run: python test_receiver.py
       - name: test_ingest

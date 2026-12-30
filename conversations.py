@@ -407,23 +407,25 @@ def _costs(con, pids):
     out = {}
     for chunk in _chunks(pids):
         marks = ",".join("?" * len(chunk))
-        for (rid, model, provider, speed, geo, ts, cost, inp, out_t, cr, cw,
-             c5, c1) in con.execute(
+        for (rid, model, provider, speed, geo, ts, cost, est, inp, out_t, cr,
+             cw, c5, c1, searches) in con.execute(
                 f"""SELECT request_id, model, provider, speed, inference_geo,
-                           ts, cost_usd, COALESCE(input_tokens, 0),
+                           ts, cost_usd, cost_est, COALESCE(input_tokens, 0),
                            COALESCE(output_tokens, 0),
                            COALESCE(cache_read_tokens, 0),
                            COALESCE(cache_create_tokens, 0),
                            COALESCE(cache_5m_tokens, 0),
-                           COALESCE(cache_1h_tokens, 0)
-                      FROM api_requests WHERE prompt_id IN ({marks})""",
+                           COALESCE(cache_1h_tokens, 0),
+                           COALESCE(web_search_requests, 0)
+                      FROM billed_requests WHERE prompt_id IN ({marks})""",
                 chunk):
-            est = cost is None
-            if est:
+            if cost is None:
                 cost = pricing.estimate_cost(
                     model, inp, out_t, cr, c5, c1, max(cw - c5 - c1, 0), ts,
                     provider, speed, geo)
-            out[rid] = (cost, est, model)
+                if cost is not None:
+                    cost += pricing.web_search_cost(searches, model)
+            out[rid] = (cost, bool(est), model)
     return out
 
 

@@ -531,8 +531,8 @@ def model_name(raw):
     Used for requestedModel and advisorModel too, so comparing either with
     `model` means something: a Bedrock profile id and its plain Anthropic id
     are one model, not a substitution. canonical_model() keeps a `[1m]`
-    suffix, which is part of what was asked for, and returns nothing for a
-    gateway model (`deepseek/...`), which is then kept exactly as written.
+    suffix, which is part of what was asked for, and returns nothing for an
+    opaque deployment id, which is then kept exactly as written.
     """
     if not isinstance(raw, str) or not raw:
         return None
@@ -743,6 +743,8 @@ def handle_assistant(rows, entry, prompt_id, session_id, agent=None,
     # Anthropic form.
     raw_model = msg.get("model", "?")
     canon, provider = canon_model(raw_model)
+    if rid.startswith(pricing.OPENROUTER_ID_PREFIX):
+        provider = pricing.OPENROUTER
     model = canon or raw_model
     inp_t = usage.get("input_tokens", 0) or 0
     read_t = usage.get("cache_read_input_tokens", 0) or 0
@@ -792,7 +794,9 @@ def handle_assistant(rows, entry, prompt_id, session_id, agent=None,
         _str_or_none(entry.get("attributionSkill")),
         _str_or_none(entry.get("attributionPlugin")),
         _str_or_none(entry.get("attributionMcpServer")),
-        _str_or_none(entry.get("attributionMcpTool")))
+        _str_or_none(entry.get("attributionMcpTool")),
+        # v12: the host a gateway handed the request to
+        _str_or_none(msg.get("provider")))
     if switches is not None and agent is None:
         switches.note(rows, rid, ts, prompt_id, model, effort, speed)
 
