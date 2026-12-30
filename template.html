@@ -233,7 +233,7 @@
   #tile-pop .tp-label { color: var(--text-muted); font-size: 12px; }
   #tile-pop .tp-value { font-size: 24px; font-weight: 600; margin-top: 2px; }
   #tile-pop .tp-hint { color: var(--text-secondary); font-size: 12px; margin-top: 5px; }
-  #tile-pop .tp-detail { color: var(--text-muted); font-size: 11px; margin-top: 3px; }
+  #tile-pop .tp-detail { color: var(--text-muted); font-size: 11px; margin-top: 3px; white-space: pre-line; }
   #tile-pop .tp-hint:empty, #tile-pop .tp-detail:empty { display: none; }
   /* An error count in the table is the one place this page uses red - see
      --danger. */
@@ -708,6 +708,7 @@
     <div class="tile" id="tile-errors"><div class="label">Errors</div><div class="value" id="t-errors">–</div><div class="hint" id="t-errors-h"></div></div>
     <div class="tile" id="tile-baseline"><div class="label">Per-day vs baseline</div><div class="value" id="t-baseline">–</div><div class="hint" id="t-baseline-h"></div></div>
     <div class="tile" id="tile-overhead" hidden><div class="label">Fixed overhead</div><div class="value" id="t-overhead">–</div><div class="hint" id="t-overhead-h"></div></div>
+    <div class="tile" id="tile-gateway" hidden><div class="label">Gateway spend</div><div class="value" id="t-gateway">–</div><div class="hint" id="t-gateway-h"></div></div>
   </div>
 
   <!-- Filled and positioned by initTilePop() from whichever tile is hovered
@@ -780,7 +781,7 @@
     <div class="cap-notice" id="sess-cap-notice" hidden></div>
   </div>
 
-  <footer>One row per user prompt; subagent work and harness-injected turns are folded into the prompt that caused them. Costs marked ~ are estimated from the public pricing table (historical backfill); others are reported by Claude Code itself.</footer>
+  <footer>One row per user prompt; subagent work and harness-injected turns are folded into the prompt that caused them. Costs marked ~ are estimated from public prices; others are reported by Claude Code, or by the gateway that charged for them.</footer>
 </div>
 
 <script>
@@ -1691,7 +1692,9 @@ function renderTiles(rs) {
   const savedPct = alt > 0 ? Math.round(100 * (alt - cost) / alt) : 0;
   $("t-cost-h").textContent = alt > cost
     ? "without caching: " + fmtCost(alt, anyEst) + " (−" + savedPct + "%)"
-    : (anyEst ? "includes estimated historical rows" : "reported by Claude Code");
+    : (anyEst ? "includes estimates"
+              : DATA.gateway && DATA.gateway.charged ? "reported by Claude Code and OpenRouter"
+              : "reported by Claude Code");
   $("t-cost").title = "Caching saved " + fmtCost(alt - cost, false) + " on this slice";
 }
 
@@ -3673,6 +3676,29 @@ function renderOverheadTile() {
     ([qs, , n, usd]) => qs + ": " + fmtUsd(usd) + " (" + fmtFull(n) + ")").join("\n");
 }
 
+/* What went through a gateway (OpenRouter): billed per token, unlike the
+   list-price value of subscription traffic, and already inside every cost on
+   the page. All history, like the overhead tile. "~" until every request
+   carries the gateway's own charge. */
+const GATEWAY_LINES = 12;
+function renderGatewayTile() {
+  const g = DATA.gateway, tile = $("tile-gateway");
+  if (!g || !g.calls) { tile.hidden = true; return; }
+  tile.hidden = false;
+  $("t-gateway").textContent = fmtCost(g.cost, g.charged < g.calls);
+  $("t-gateway-h").textContent = fmtFull(g.calls) + " requests, all history · " +
+    (g.charged ? fmtFull(g.charged) + " at the actual charge" : "list-price estimate") +
+    (g.unpriced ? " · " + fmtFull(g.unpriced) + " unpriced, counted as $0" : "");
+  const lines = g.rows.slice(0, GATEWAY_LINES).map(r =>
+    r.model + (r.upstream ? " via " + r.upstream : "") + ": " +
+    (r.unpriced === r.calls ? "no price" : fmtCost(r.cost, r.charged < r.calls)) +
+    " (" + fmtFull(r.calls) + ")");
+  if (g.rows.length > GATEWAY_LINES)
+    lines.push("and " + (g.rows.length - GATEWAY_LINES) + " more");
+  lines.push("Claude Code recorded " + fmtUsd(g.cli) + " for these requests");
+  $("t-gateway").title = lines.join("\n");
+}
+
 /* Claude Code's own /insights report describes the account, not this
    dashboard's slice of it, and is easy to forget exists. */
 function renderInsightsLink() {
@@ -5194,11 +5220,13 @@ function renderNotice() {
   if (zero.length)
     bits.push(`${zero.length} model${zero.length > 1 ? "s have" : " has"} no ` +
               `price entry and ${zero.length > 1 ? "are" : "is"} counted as ` +
-              `$0.00: ${zero.map(nameOf).join(", ")}. Add rates in pricing.local.json.`);
+              `$0.00: ${zero.map(nameOf).join(", ")}. Add rates in pricing.local.json` +
+              (zero.some(u => u.provider === "openrouter")
+                ? `, or run "python openrouter.py prices" for OpenRouter models.` : "."));
   if (nosplit.length)
     bits.push(`${nosplit.length} model${nosplit.length > 1 ? "s have" : " has"} ` +
               `no price entry; ${nosplit.length > 1 ? "their" : "its"} cost is ` +
-              `Claude Code's own reported figure, with no cache/output ` +
+              `the reported figure, with no cache/output ` +
               `breakdown: ${nosplit.map(nameOf).join(", ")}.`);
   if (DATA.truncated)
     bits.push(`Showing the newest ${fmtFull(DATA.rows.length)} of ` +
@@ -5286,6 +5314,7 @@ initViewSwitch();
 if (!hideSubscriptionTiles()) renderBurnTile();
 renderClock();
 renderOverheadTile();
+renderGatewayTile();
 renderInsightsLink();
 renderCostBasisBadge();
 render();

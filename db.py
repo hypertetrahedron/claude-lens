@@ -192,8 +192,16 @@ def qs_group(qs):
 #       record: the CLI's own measured session total) and pr_links. Worktree
 #       sessions are folded into their repository's project in place, and
 #       ingest_state is cleared so a re-parse fills the new columns.
+#  12 - third-party models behind a gateway. api_requests gains upstream (the
+#       host that served the request, the transcript's message.provider), and
+#       provider is set to "openrouter" for every request with an OpenRouter
+#       generation id and "gateway" for any other vendor/model id. New table
+#       request_charges holds what OpenRouter says it charged (openrouter.py
+#       charges). cost_usd is untouched: for these models it is Claude Code's
+#       fallback figure, and billed_requests is what replaces it when read.
+#       Clears ingest_state so a re-parse fills upstream.
 # ---------------------------------------------------------------------------
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS prompts (
@@ -246,7 +254,8 @@ CREATE TABLE IF NOT EXISTS api_requests (
     skill             TEXT,
     plugin            TEXT,
     mcp_server        TEXT,
-    mcp_tool          TEXT
+    mcp_tool          TEXT,
+    upstream          TEXT
 );
 CREATE TABLE IF NOT EXISTS tool_calls (
     tool_use_id TEXT PRIMARY KEY,
@@ -378,6 +387,15 @@ CREATE TABLE IF NOT EXISTS pr_links (
     repo       TEXT,
     ts         TEXT,
     PRIMARY KEY (session_id, url)
+);
+-- What a gateway says one request really cost, fetched by its own id
+-- (openrouter.py charges). `missing` counts the times it had no record of it.
+CREATE TABLE IF NOT EXISTS request_charges (
+    request_id TEXT PRIMARY KEY,
+    cost_usd   REAL,
+    upstream   TEXT,
+    fetched_at TEXT,
+    missing    INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS remote_state (
     host         TEXT PRIMARY KEY,
@@ -656,10 +674,110 @@ def _migrate_to_11(con):
     con.execute("DELETE FROM ingest_state")
 
 
+def _migrate_to_12(con):
+    """api_requests.upstream, and the route of every gateway request.
+
+    provider is corrected in place because an OTel row wins every conflict: a
+    re-parse could never change it. request_charges already exists (_prepare).
+    """
+    import pricing
+    have = {r[1] for r in con.execute("PRAGMA table_info(api_requests)")}
+    if "upstream" not in have:
+        con.execute("ALTER TABLE api_requests ADD COLUMN upstream TEXT")
+    for raw, is_or in con.execute(
+            "SELECT DISTINCT COALESCE(model_raw, model), "
+            "substr(request_id, 1, 4) = 'gen-' FROM api_requests "
+            "WHERE substr(request_id, 1, 4) = 'gen-' "
+            "OR instr(COALESCE(model_raw, model), '/') > 0").fetchall():
+        canon, provider = pricing.request_identity(raw, "gen-" if is_or else "")
+        if provider not in pricing.GATEWAY_PROVIDERS:
+            continue            # a Bedrock ARN has a "/" too: not ours to touch
+        # A contracted rate only ever covered models the organisation listed.
+        if pricing.is_gateway_model(raw):
+            con.execute("UPDATE api_requests SET cost_basis = NULL "
+                        "WHERE COALESCE(model_raw, model) = ?", (raw,))
+        con.execute(
+            "UPDATE api_requests SET model = ?, model_raw = ?, provider = ? "
+            "WHERE COALESCE(model_raw, model) = ? "
+            "AND (substr(request_id, 1, 4) = 'gen-') = ?",
+            (canon or raw, raw, provider, raw, is_or))
+    con.execute("DELETE FROM ingest_state")
+
+
 MIGRATIONS = {2: _migrate_to_2, 3: _migrate_to_3, 4: _migrate_to_4,
               5: _migrate_to_5, 6: _migrate_to_6, 7: _migrate_to_7,
               8: _migrate_to_8, 9: _migrate_to_9, 10: _migrate_to_10,
-              11: _migrate_to_11}
+              11: _migrate_to_11, 12: _migrate_to_12}
+
+# A request that went through a gateway, for a WHERE on api_requests. The id
+# and model tests cover a row written with no route worked out, by a receiver
+# still running the code from before v12.
+GATEWAY_SQL = ("(COALESCE(provider, '') IN ('openrouter', 'gateway')"
+               " OR substr(request_id, 1, 4) = 'gen-'"
+               " OR is_vendor_model(model))")
+
+# api_requests as money should be read. Everything that adds up cost selects
+# from this and not from the table, so one place decides what a cost is:
+#
+#   - a gateway's own charge for the request, when it has been fetched;
+#   - for another vendor's model, gateway_cost(): Claude Code has no rate for
+#     it and reports a fallback Opus figure, which is nobody's price
+#     (unless the row was stamped "contracted": then it did have a rate);
+#   - otherwise Claude Code's figure, or NULL for the reader to estimate.
+#
+# cost_est is 1 where cost_usd is an estimate (or NULL), 0 where somebody
+# measured it; charged is 1 only for the gateway's own figure. long_prompt is the request's price tier: with the model, it is
+# what a GROUP BY needs to keep differently priced requests apart. cli_usd is
+# Claude Code's figure, whatever it was worth.
+_BILLED_VIEW = """CREATE TEMP VIEW IF NOT EXISTS billed_requests AS
+SELECT request_id, prompt_id, session_id, ts, model, input_tokens,
+       output_tokens, cache_read_tokens, cache_create_tokens, cache_5m_tokens,
+       cache_1h_tokens, query_source, agent_name, model_raw,
+       {provider} AS provider, effort,
+       speed, thinking_tokens, stop_reason, server_tool_requests,
+       inference_geo, context_tokens, error, web_search_requests, skill,
+       plugin, mcp_server,
+       COALESCE({charge_upstream}, upstream) AS upstream,
+       cost_usd AS cli_usd,
+       CASE WHEN {charged} THEN {charge}
+            WHEN {ours} THEN gateway_cost(
+                model, {provider}, ts, COALESCE(input_tokens, 0),
+                COALESCE(output_tokens, 0), COALESCE(cache_read_tokens, 0),
+                COALESCE(cache_create_tokens, 0), COALESCE(cache_5m_tokens, 0),
+                COALESCE(cache_1h_tokens, 0), web_search_requests)
+            ELSE cost_usd END AS cost_usd,
+       CASE WHEN {charged} THEN 0
+            WHEN {ours} THEN 1
+            ELSE cost_usd IS NULL END AS cost_est,
+       {charged} AS charged,
+       CASE WHEN is_vendor_model(model)
+            THEN gateway_tier(model, {provider}, ts, {prompt})
+            ELSE {long} END AS long_prompt
+  FROM main.api_requests"""
+
+
+def _add_billing(con):
+    """The pricing functions and the billed_requests view, per connection."""
+    import pricing
+    for name, nargs, fn in (("is_vendor_model", 1, pricing.is_vendor_model),
+                            ("gateway_cost", 10, pricing.gateway_cost),
+                            ("gateway_tier", 4, pricing.gateway_tier)):
+        con.create_function(name, nargs, fn)
+    charge, charge_upstream = (
+        f"(SELECT c.{col} FROM main.request_charges c "
+        "WHERE c.request_id = api_requests.request_id)"
+        for col in ("cost_usd", "upstream"))
+    # The generation id settles the route whatever the column says.
+    is_or = "(substr(request_id, 1, 4) = 'gen-')"
+    con.execute(_BILLED_VIEW.format(
+        charge=charge, charge_upstream=f"CASE WHEN {is_or} THEN {charge_upstream} END",
+        provider=f"(CASE WHEN {is_or} THEN 'openrouter' ELSE provider END)",
+        ours=f"((is_vendor_model(model) AND COALESCE(cost_basis, '') <> "
+             f"'contracted') OR ({is_or} AND cost_usd IS NULL))",
+        charged=f"({is_or} AND {charge} IS NOT NULL)",
+        prompt="(COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0)"
+               " + COALESCE(cache_create_tokens, 0))",
+        long=pricing.LONG_PROMPT_SQL))
 
 
 def project_from_folder(name):
@@ -707,6 +825,7 @@ def connect(path=DB_PATH, cross_thread=False):
     # exits.
     try:
         _prepare(con, path)
+        _add_billing(con)
     except BaseException:
         try:
             con.rollback()
@@ -836,7 +955,9 @@ REQUEST_COLS = ("request_id", "prompt_id", "session_id", "ts", "model",
                 # v11
                 "web_search_requests", "requested_model", "advisor_model",
                 "thinking_ms", "iterations", "shape_hash", "parent_agent_id",
-                "skill", "plugin", "mcp_server", "mcp_tool")
+                "skill", "plugin", "mcp_server", "mcp_tool",
+                # v12
+                "upstream")
 _REQ_PLACEHOLDERS = ",".join("?" * len(REQUEST_COLS))
 _REQ_NAMES = ",".join(REQUEST_COLS)
 _CTX_IDX = REQUEST_COLS.index("context_tokens")
@@ -876,7 +997,7 @@ OTEL_FILLS_ONLY = frozenset({
     "effort", "speed", "agent_name",
     "web_search_requests", "requested_model", "advisor_model", "thinking_ms",
     "iterations", "shape_hash", "parent_agent_id",
-    "skill", "plugin", "mcp_server", "mcp_tool"})
+    "skill", "plugin", "mcp_server", "mcp_tool", "upstream"})
 
 
 def _otel_assignment(col):

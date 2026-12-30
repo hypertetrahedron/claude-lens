@@ -19,6 +19,7 @@ A local usage dashboard for Claude Code: transcripts and OTel telemetry in,
 ```
 python test_sources.py          # the whole suite
 python test_pricing.py          # rates, cache multipliers, fast mode, retirement
+python test_openrouter.py       # OpenRouter price history, charge lookup
 python test_receiver.py         # OTel attributes, dirty fingerprint, SessionEnd hook
 python test_ingest.py           # transcript parsing, schema v8, --db
 python test_build.py            # payload contract, cache misses, blocks, pages
@@ -27,6 +28,7 @@ python jsonl_ingest.py          # ingest every configured source
 python jsonl_ingest.py --db PATH          # ... into a database elsewhere
 python build_dashboard.py       # rebuild dashboard.html + index.html
 python build_dashboard.py --conversations 0   # ... without the per-prompt pages
+python openrouter.py prices     # refresh third-party model prices (network)
 python digest.py                # weekly report into reports/
 python jsonl_ingest.py --remote-status    # why a remote host is quiet
 python install.py hook install --dry-run  # hooks / otel / service installers
@@ -75,6 +77,11 @@ process environment, so point a test `claude -p` at it with
   `effort`/`speed`/`thinking_tokens` arrives. Adding a transcript-only column
   means adding it to that frozenset too, or live sessions will simply not
   have it.
+- **Read cost from `billed_requests`, never `api_requests.cost_usd`.** The
+  CLI reports a fallback Opus cost for a third-party model; that column keeps
+  it as received, and the temp view (`db._add_billing`) replaces it with the
+  gateway's charge or an estimate. `cost_est` says which rows are estimates -
+  a non-NULL `cost_usd` no longer means measured.
 - `tool_calls`, `agents` and `sessions` merge rather than replace: each write
   fills what is NULL and leaves what is known alone, because the transcript
   and OTel each know a different half (sizes vs durations, requested vs

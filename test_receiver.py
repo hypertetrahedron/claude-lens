@@ -355,6 +355,12 @@ class CostBasis(unittest.TestCase):
                        {"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "1"}})
         self.assertEqual(receiver.cost_basis(paths=[p]), "list")
 
+    def test_a_gateway_request_is_routed_and_declares_no_basis(self):
+        row = receiver.request_row({"model": "acme/model-1", "cost_usd": 1.0},
+                                   "gen-1", "p", "s", "2026-12-01T00:00:00Z")
+        self.assertEqual((row["model"], row["provider"], row["cost_basis"]),
+                         ("acme/model-1", "openrouter", None))
+
     def test_contracted_with_managed_model_pricing(self):
         p = self.write("managed-settings.json",
                        {"modelPricing": {"multiplier": 0.85}})
@@ -467,7 +473,14 @@ class Fingerprint(ReceiverCase):
         # something new to show for each.
         self.assertEqual(set(receiver.FINGERPRINT_TABLES),
                          {"api_requests", "prompts", "tool_calls", "edits",
-                          "agents", "session_events"})
+                          "agents", "session_events", "request_charges"})
+
+    def test_a_charge_filling_an_existing_row_is_noticed(self):
+        self.con.execute("INSERT INTO request_charges (request_id, missing) "
+                         "VALUES ('gen-1', 1)")
+        before = receiver.data_fingerprint(self.con)
+        self.con.execute("UPDATE request_charges SET cost_usd = 0.5")
+        self.assertNotEqual(receiver.data_fingerprint(self.con), before)
 
     def test_missing_fingerprint_table_contributes_none(self):
         self.con.execute("DROP TABLE session_events")

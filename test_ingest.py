@@ -69,7 +69,7 @@ def assistant(request_id, ts, model="claude-opus-5", output=100, blocks=(),
               advisorModel="claude-opus-5", thinkingDurationMs=1500,
               message={"role": "assistant", "model": model,
                        "stop_reason": stop, "content": list(blocks),
-                       "usage": usage})
+                       "provider": "SomeHost", "usage": usage})
     if agent:
         e["agentId"] = agent
         e["isSidechain"] = True
@@ -1281,6 +1281,49 @@ CREATE TABLE ingest_state (path TEXT PRIMARY KEY, size INTEGER, mtime REAL);
 """
 
 BEDROCK_RAW_MODEL = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+class MigrationToV12(unittest.TestCase):
+    """Gateway requests stored before the route was worked out."""
+
+    def test_route_is_corrected_in_place_and_cost_is_kept(self):
+        tmp = tempfile.mkdtemp(prefix="lens-migrate-v12-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "v11.db")
+        con = db.connect(path)
+        for rid, model, cost in (
+                ("gen-1", "openai/gpt-x", 1.0),
+                ("gen-2", "anthropic/claude-sonnet-5.5", 2.0),
+                ("req_3", "acme/model-1", 3.0),
+                ("req_4", "claude-opus-5", 4.0),
+                ("req_5", "arn:aws:bedrock:us-east-1:1:application-"
+                          "inference-profile/abc", 5.0)):
+            db.upsert_request(con, {"request_id": rid, "model": model,
+                                    "model_raw": model, "cost_usd": cost},
+                              "otel")
+        # Priced through an alias this machine no longer has.
+        con.execute("UPDATE api_requests SET model = 'claude-sonnet-5', "
+                    "provider = 'bedrock' WHERE request_id = 'req_5'")
+        con.execute("DROP VIEW billed_requests")
+        con.execute("ALTER TABLE api_requests DROP COLUMN upstream"
+                    if sqlite3.sqlite_version_info >= (3, 35) else "SELECT 1")
+        con.execute("DROP TABLE request_charges")
+        con.execute("INSERT INTO ingest_state VALUES ('x', 1, 2.0)")
+        con.execute("PRAGMA user_version = 11")
+        con.commit()
+        con.close()
+        con = db.connect(path)
+        self.addCleanup(con.close)
+        self.assertEqual(con.execute(
+            "SELECT request_id, model, provider, cost_usd, upstream "
+            "FROM api_requests ORDER BY request_id").fetchall(), [
+                ("gen-1", "openai/gpt-x", "openrouter", 1.0, None),
+                ("gen-2", "claude-sonnet-5-5", "openrouter", 2.0, None),
+                ("req_3", "acme/model-1", "gateway", 3.0, None),
+                ("req_4", "claude-opus-5", None, 4.0, None),
+                ("req_5", "claude-sonnet-5", "bedrock", 5.0, None)])
+        self.assertEqual(con.execute(
+            "SELECT COUNT(*) FROM ingest_state").fetchone()[0], 0)
 
 
 class MigrationFromV1(unittest.TestCase):

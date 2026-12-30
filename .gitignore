@@ -16,3 +16,6 @@ sources.json
 
 # local pricing corrections (region rates, deployment-ARN mappings)
 pricing.local.json
+
+# downloaded price history (openrouter.py prices)
+openrouter-prices.json
